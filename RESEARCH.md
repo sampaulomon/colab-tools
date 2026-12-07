@@ -73,3 +73,8 @@ N=8, 12 and 16 are within noise, so `SPEC_N_MAX=8` is the default.
 
 - 120000 and 160000 were not tried because 110000 already fails. Without the drafter, 200000 context fit earlier at about 35 tok/s on code.
 - Each figure is a single run, so small gaps are indicative only.
+
+## See also
+
+- `APPROACH.md`: the distilled reasoning behind these numbers (repository setup, CUDA build, dspark/speculative decoding, KV cache, and the full reasoning chain that produced the defaults).
+- `samples/`: sanitized samples of the drafter, no-drafter and start-sequence logs, with every secret and session identifier stripped.

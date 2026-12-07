@@ -1,0 +1,33 @@
+# Sample: session start sequence (t4/start.sh -> l4/start.sh)
+# Strip: the real session name, the real tunnel pid, the real Hugging Face token.
+# Model paths and model filenames kept.
+
+$ l4/start.sh
+
+[exec] exec t4/start.sh
+[start] SESSION=<SESSION_NAME>
+[start] HF_REPO=<HF_REPO>
+[start] GPU=L4
+[start] TARGET_ARCH=75;89
+[start] MODEL_PATTERN=*UD-Q4_K_XL*
+[start] ARCHIVE=llama-server-multi.tar.gz
+[start] N_CPU_MOE=0
+[start] CTX=100000
+[start] NP=1
+[start] CACHE_K=q8_0
+[start] CACHE_V=q8_0
+[start] FLASH_ATTN=on
+[start] THREADS=0
+[start] MODEL_DRAFT=dspark-Inkling-2-Mini-Q8_0.gguf
+[start] SPEC_TYPE=draft-dspark
+[start] SPEC_N_MAX=8
+[start] BATCH=2048
+[start] UBATCH=1024
+
+[session] create (or reuse)
+[server] start llama-server with --spec-type draft-dspark --spec-draft-n-max 8
+[server] SERVER_STARTED /content/models/<MODEL_FILE>.gguf /content/models/<DRAFTER_FILE>.gguf
+
+waiting for /v1/models
+READY
+tunnel pid <TUNNEL_PID> -> http://127.0.0.1:8090

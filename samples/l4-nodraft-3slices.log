@@ -1,0 +1,44 @@
+# Sample: L4 no-drafter, 80000 context, 3-slice timing (the negative branch)
+# SOURCE: logs/l4-moby-nodraft-c80000-3slices.log (git-ignored)
+# Strip: the real session name, the real tunnel pid. Model paths and model filenames kept.
+# Numbers are illustrative, from a single run; gaps under ~5% are noise.
+
+SERVER_STARTED /content/models/Inkling-2-Mini-UD-Q4_K_XL.gguf
+waiting for /v1/models
+READY
+tunnel pid <TUNNEL_PID> -> http://127.0.0.1:8090
+
+## slice 1 (data/moby-slice1.txt, ~5,167 lines)
+{
+  "prompt_n": 38669,
+  "prompt_per_second": 598.38,
+  "predicted_n": 64,
+  "predicted_per_second": 30.18,
+  "draft_n": 0,
+  "draft_n_accepted": 0
+}
+
+## slice 2 (data/moby-slice2.txt, ~4,775 lines)
+{
+  "prompt_n": 35880,
+  "prompt_per_second": 604.32,
+  "predicted_n": 64,
+  "predicted_per_second": 30.34,
+  "draft_n": 0,
+  "draft_n_accepted": 0
+}
+
+## slice 3 (data/moby-slice3.txt, ~4,986 lines)
+{
+  "prompt_n": 37530,
+  "prompt_per_second": 592.71,
+  "predicted_n": 64,
+  "predicted_per_second": 30.20,
+  "draft_n": 0,
+  "draft_n_accepted": 0
+}
+
+# Observations (single run, indicative only):
+# - prompt throughput ~600 tok/s without the drafter, comparable to the drafter case.
+# - generation throughput ~30 tok/s, versus ~69.4 tok/s with the drafter and N=8.
+# - peak memory ~19,222 MiB (no drafter, no acceptance bookkeeping).

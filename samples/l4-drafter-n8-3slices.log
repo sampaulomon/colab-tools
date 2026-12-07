@@ -1,0 +1,44 @@
+# Sample: L4 drafter N=8, 80000 context, 3-slice timing
+# SOURCE: logs/l4-moby-drafter-n8-c80000-3slices.log (git-ignored), structure adjusted for sample use
+# Strip: the real session name, the real tunnel pid, the real Hugging Face token. Model paths and model filenames kept.
+# Numbers are illustrative, from a single run; gaps under ~5% are noise.
+
+SERVER_STARTED /content/models/Inkling-2-Mini-UD-Q4_K_XL.gguf /content/models/dspark-Inkling-2-Mini-Q8_0.gguf
+waiting for /v1/models
+READY
+tunnel pid <TUNNEL_PID> -> http://127.0.0.1:8090
+
+## slice 1 (data/moby-slice1.txt, ~5,167 lines)
+{
+  "prompt_n": 38669,
+  "prompt_per_second": 643.99,
+  "predicted_n": 64,
+  "predicted_per_second": 17.20,
+  "draft_n": 214,
+  "draft_n_accepted": 31
+}
+
+## slice 2 (data/moby-slice2.txt, ~4,775 lines)
+{
+  "prompt_n": 35880,
+  "prompt_per_second": 641.00,
+  "predicted_n": 64,
+  "predicted_per_second": 27.87,
+  "draft_n": 93,
+  "draft_n_accepted": 39
+}
+
+## slice 3 (data/moby-slice3.txt, ~4,986 lines)
+{
+  "prompt_n": 37530,
+  "prompt_per_second": 631.00,
+  "predicted_n": 64,
+  "predicted_per_second": 26.49,
+  "draft_n": 86,
+  "draft_n_accepted": 40
+}
+
+# Observations (single run, indicative only):
+# - prompt throughput ~640 tok/s across all three slices (drafter active, context 80000).
+# - generation throughput ~17-28 tok/s per slice; acceptance ~90% of draft tokens on slice 1.
+# - peak memory ~21,754 MiB.
