@@ -15,7 +15,7 @@ if sh("curl -fsS http://127.0.0.1:$REMOTE_PORT/health").returncode == 0:
 sh("mkdir -p /content/bin /content/models; pip -q install -U huggingface_hub >/dev/null 2>&1")
 # model and binary download in parallel
 m = subprocess.Popen("hf download $MODEL_REPO --include '$MODEL_PATTERN' --local-dir /content/models > /content/dl.log 2>&1", shell=True)
-b = subprocess.Popen("hf download $HF_REPO --local-dir /content/bin > /content/bin.log 2>&1 && cd /content/bin && tar -xzf llama-server-t4.tar.gz", shell=True)
+b = subprocess.Popen("hf download $HF_REPO --local-dir /content/bin > /content/bin.log 2>&1 && cd /content/bin && tar -xzf $ARCHIVE", shell=True)
 if b.wait() != 0: print("BIN_FETCH_FAILED (archive not on HF yet?)"); print(sh("tail -3 /content/bin.log").stdout); raise SystemExit(1)
 if m.wait() != 0: print("MODEL_FETCH_FAILED"); print(sh("tail -3 /content/dl.log").stdout); raise SystemExit(1)
 gguf = sh("find /content/models -name '*.gguf' | head -1").stdout.strip()

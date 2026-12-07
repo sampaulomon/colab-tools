@@ -25,6 +25,8 @@ All settings live in `t4/env.sh` and can be overridden through the environment: 
 
 ## Notes
 
+L4 scripts are in `l4/` (set `HF_REPO` to a repo with the combined archive; `l4/build.sh` builds and uploads it).
+
 See `RESEARCH.md` for measured speeds and limits.
 
 ## License

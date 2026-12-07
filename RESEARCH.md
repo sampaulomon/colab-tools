@@ -27,3 +27,7 @@ Best value is 5, the lowest that loads. Settings 1 to 3 were not tested because 
 
 - `colab exec` often drops with "Connection was lost" during long calls or while the server loads. Use short exec calls (about 30 s timeout) and poll the server over HTTP instead.
 - The T4 session costs about 1.32 compute units per hour.
+
+## L4 test plan
+
+Quant order, largest first: UD-Q8_K_XL (22.87 GB), UD-Q4_K_M (16.61), UD-IQ4_XS (15.73), UD-Q3_K_XL (13.63). Q8 will not fit fully on 24 GB, so start with `N_CPU_MOE` near 5 and lower it until OOM. Run `l4/build.sh` once to create the combined archive (`CMAKE_CUDA_ARCHITECTURES="75;89"`).

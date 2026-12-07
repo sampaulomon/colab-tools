@@ -6,6 +6,7 @@ GPU="${GPU:-T4}"
 HF_REPO="${HF_REPO:-ozymandias211/inkling-2-mini-llama-cpp-t4}"
 MODEL_REPO="${MODEL_REPO:-unsloth/Inkling-2-Mini-GGUF}"
 MODEL_PATTERN="${MODEL_PATTERN:-*UD-Q4_K_XL*}"
+ARCHIVE="${ARCHIVE:-llama-server-t4.tar.gz}"
 N_CPU_MOE="${N_CPU_MOE:-5}"   # T4 best: 5 (4 and 0 OOM); raise if VRAM OOM
 CTX="${CTX:-4096}"
 COLAB="${COLAB_BIN:-$HOME/.local/bin/colab}"
