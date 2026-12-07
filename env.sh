@@ -1,0 +1,16 @@
+# Shared settings; override via environment.
+SESSION="${SESSION:-inkling}"
+REMOTE_PORT="${REMOTE_PORT:-8090}"
+LOCAL_PORT="${LOCAL_PORT:-8090}"
+GPU="${GPU:-T4}"
+HF_REPO="${HF_REPO:-ozymandias211/inkling-2-mini-llama-cpp-t4}"
+MODEL_REPO="${MODEL_REPO:-unsloth/Inkling-2-Mini-GGUF}"
+MODEL_PATTERN="${MODEL_PATTERN:-*UD-Q4_K_XL*}"
+N_CPU_MOE="${N_CPU_MOE:-5}"   # T4 best: 5 (4 and 0 OOM); raise if VRAM OOM
+CTX="${CTX:-4096}"
+COLAB="${COLAB_BIN:-$HOME/.local/bin/colab}"
+KEY="${COLAB_SSH_KEY:-$HOME/.ssh/id_ed25519_colab}"
+PIDFILE="/tmp/colab-tunnel-${SESSION}-${LOCAL_PORT}.pid"
+rexec() { # run a python file on the runtime via the kernel channel
+  "$COLAB" exec -s "$SESSION" -f "$1" --timeout "${2:-600}"
+}

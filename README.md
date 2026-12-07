@@ -1,0 +1,32 @@
+# colab
+
+Scripts to run Inkling-2-Mini (llama.cpp, UD-Q4_K_XL GGUF) on a Google Colab T4 runtime and reach it through a local tunnel.
+
+## Prerequisites
+
+- A Colab account with compute units.
+- The unofficial `google-colab-cli` (provides the `colab` command, default path `~/.local/bin/colab`). Install it with `uv tool install google-colab-cli` and sign in once.
+- An SSH key for the tunnel (default `~/.ssh/id_ed25519_colab`).
+- `curl`, `jq`.
+
+## Usage
+
+    ./start.sh    # create the session if needed, fetch binary and model, start the server, open the tunnel
+    ./check.sh    # report session, server and tunnel state
+    ./stop.sh     # close the tunnel and stop the session
+
+The server is then at `http://127.0.0.1:8090` (OpenAI compatible API).
+
+## Settings
+
+All settings live in `env.sh` and can be overridden through the environment: `SESSION`, `GPU`, `REMOTE_PORT`, `LOCAL_PORT`, `HF_REPO`, `MODEL_REPO`, `MODEL_PATTERN`, `N_CPU_MOE`, `CTX`, `COLAB_BIN`, `COLAB_SSH_KEY`.
+
+`HF_REPO` defaults to `ozymandias211/inkling-2-mini-llama-cpp-t4`, a prebuilt T4 `llama-server` archive. It is built for sm_75 only, so it does not run on L4.
+
+## Notes
+
+See `RESEARCH.md` for measured speeds and limits.
+
+## License
+
+MIT
