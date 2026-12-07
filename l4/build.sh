@@ -3,7 +3,7 @@
 # Needs HF_TOKEN (write access) in the environment. Not run automatically: bills an L4 session.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"; . "$(dirname "$0")/../t4/env.sh"
-: "${HF_TOKEN:?set HF_TOKEN}"
+[ -n "${HF_TOKEN:-}" ] || { echo "set HF_TOKEN with write access" >&2; exit 1; }
 "$COLAB" status -s "$SESSION" >/dev/null 2>&1 || "$COLAB" new -s "$SESSION" --gpu L4
 R="$(mktemp /tmp/colab-build.XXXXXX.py)"; trap 'rm -f "$R"' EXIT
 cat > "$R" <<PY

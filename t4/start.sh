@@ -21,7 +21,7 @@ if m.wait() != 0: print("MODEL_FETCH_FAILED"); print(sh("tail -3 /content/dl.log
 gguf = sh("find /content/models -name '*.gguf' | head -1").stdout.strip()
 env = dict(os.environ, LD_LIBRARY_PATH="/content/bin:" + os.environ.get("LD_LIBRARY_PATH",""))
 subprocess.Popen(["/content/bin/llama-server","-m",gguf,"--host","127.0.0.1","--port","$REMOTE_PORT",
-  "-ngl","99","--n-cpu-moe","$N_CPU_MOE","-c","$CTX","-np","1"], stdout=open("/content/server.log","w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
+  "-ngl","99","--n-cpu-moe","$N_CPU_MOE","-c","$CTX","-np","1","-b","$BATCH","-ub","$UBATCH"], stdout=open("/content/server.log","w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
 print("SERVER_STARTED", gguf)
 PY
 rexec "$R" 1800
