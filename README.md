@@ -29,6 +29,10 @@ The default context is 80000 tokens (`CTX`). Prompt processing uses `BATCH=2048`
 
 See `RESEARCH.md` for measured speeds and limits.
 
+## Disclaimer
+
+This project is not affiliated with Google. It relies on the unofficial `google-colab-cli`, and Colab usage is subject to Google's terms and compute unit billing. The Inkling-2-Mini model and the prebuilt llama.cpp archives on Hugging Face keep their own licenses. The MIT license below covers only the scripts in this repository.
+
 ## License
 
 MIT
