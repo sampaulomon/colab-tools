@@ -1,0 +1,3093 @@
+// FILE: DeskCore/AutoScan.swift
+import Foundation
+
+/// What the acquisition layer reports about the document feeder.
+///
+/// `detected` is a paper reading another driver confirmed (TWAIN's
+/// `CAP_FEEDERLOADED`). `unconfirmed` is the ADS-3100 case: Image Capture says
+/// paper is loaded, but its flag is stuck true, so nothing can verify it.
+public enum DeskPaperReading: String, Sendable, Equatable {
+    /// No reading yet: the monitor has not polled the scanner.
+    case unknown
+    case empty
+    /// The scanner answered, and it cannot report paper.
+    case unsupported
+    case unconfirmed
+    case detected
+}
+
+extension DeskPaperReading {
+    /// The reading the desk reports, given whether this launch has a detector.
+    ///
+    /// With no detector, "no reading yet" is not something to wait for: this
+    /// build cannot ask, so the page must say so rather than claim a check that
+    /// will never answer. Every other reading, and `.unknown` while a detector
+    /// exists, passes through unchanged.
+    public func reported(detectorAvailable: Bool) -> DeskPaperReading {
+        !detectorAvailable && self == .unknown ? .unsupported : self
+    }
+}
+
+/// Holds a confirmed reading for the settle delay before allowing a scan.
+///
+/// Only `detected` can fire. An unconfirmed positive must never start a scan:
+/// on this hardware it would also fire with an empty tray and stall the device.
+/// A firing consumes the episode; the reading has to leave `detected` before a
+/// second scan can be armed, so paper that never moves cannot trigger twice.
+public struct DeskAutoScanGate: Sendable {
+    /// How long a confirmed reading must hold before the scan starts.
+    public static let delay: TimeInterval = 3
+
+    private var detectedAt: Date?
+    private var hasFired = false
+
+    public init() {}
+
+    public mutating func reset() {
+        detectedAt = nil
+        hasFired = false
+    }
+
+    /// Returns true exactly once per paper episode, when a confirmed reading has
+    /// held for `delay`.
+    public mutating func observe(_ reading: DeskPaperReading, at date: Date) -> Bool {
+        guard reading == .detected else {
+            reset()
+            return false
+        }
+        guard !hasFired else { return false }
+        guard let started = detectedAt else {
+            detectedAt = date
+            return false
+        }
+        guard date.timeIntervalSince(started) >= Self.delay else { return false }
+        hasFired = true
+        return true
+    }
+
+    /// Records that a scan already took this paper episode, however it was
+    /// started. A manual Scan during the hold must not let the hold expire into
+    /// a second scan of paper the operator already handled.
+    public mutating func markScanned() {
+        if detectedAt != nil { hasFired = true }
+    }
+}
+
+// FILE: DeskCore/DemoComposer.swift
+import Foundation
+import ParsDesign
+
+/// Deterministic sample data. The app and the contract tests share it, so a rendered
+/// state and a tested state cannot drift apart.
+public enum DemoComposer {
+    public static let defaultNow = Date(timeIntervalSince1970: 1_793_000_000)
+
+    public static func uid(_ number: Int) -> UUID { DemoScenarioSeed.uid(number) }
+
+    /// Canonical copy lives in `DemoScenarioSeed`: the capture assembler defaults a
+    /// run's scanner to this profile, and both reference the shared seed so neither
+    /// depends on the other.
+    public static let brother = DemoScenarioSeed.brother
+
+    public static let twainFixture = DeskScanner(
+        id: "twain-fixture",
+        name: "TWAIN fixture",
+        hasFlatbed: true,
+        hasFeeder: true,
+        isTWAIN: true,
+        supportedResolutions: [200, 400, 600, 1200]
+    )
+
+    public static func scanners() -> [DeskScanner] {
+        [brother, twainFixture]
+    }
+
+    public static func startState(at now: Date = defaultNow) -> DeskState {
+        DeskState(
+            runs: history(at: now),
+            route: .ready,
+            catalog: .standard,
+            scanners: scanners(),
+            selectedScannerID: brother.id,
+            discovery: .ready,
+            settings: DeskSettings(),
+            selectedInputID: DeskBuiltInInput.colorDuplex300.id,
+            selectedOutputID: nil,
+            nextSequence: 4
+        )
+    }
+
+    /* ---------- runs ---------- */
+
+    public static func history(at now: Date = defaultNow) -> [DeskRun] {
+        [
+            clinicRun(at: now),
+            receiptsRun(at: now),
+            leaseRun(at: now)
+        ]
+    }
+
+    private static func demoOutput(_ name: String, pages: Int, coin: String, finishedAt: Date) -> DeskOutput {
+        DeskOutput(files: [DeskOutputFile(name: name, pageCount: pages)], pageCount: pages, sideCount: pages,
+                   coin: coin, finishedAt: finishedAt, simulated: true)
+    }
+
+    public static func clinicRun(at now: Date = defaultNow) -> DeskRun {
+        DeskCaptureComposer.makeRun(DeskCaptureComposer.RunRecipe(
+            id: uid(1), name: "Clinic intake", createdAt: now.addingTimeInterval(-7_200), pages: 8,
+            documentTitles: ["Intake form", "Consent"], blankPages: [8], state: .exported,
+            postPlan: .completed([.deskew, .compress]),
+            recorded: [.ocr, .language, .keywords, .naming, .format, .deskew, .compress],
+            output: demoOutput("Clinic intake.pdf", pages: 7, coin: "PDF", finishedAt: now.addingTimeInterval(-6_600)),
+            outputID: DeskCatalog.autoOutputID, sideBase: 20_000))
+    }
+
+    public static func receiptsRun(at now: Date = defaultNow) -> DeskRun {
+        DeskCaptureComposer.makeRun(DeskCaptureComposer.RunRecipe(
+            id: uid(2), name: "Receipts October", createdAt: now.addingTimeInterval(-86_400), pages: 6,
+            documentTitles: ["October receipts"], blankPages: [], state: .draft, postPlan: .queued([.deskew]),
+            recorded: [.ocr, .language, .keywords, .naming, .format, .deskew], output: nil,
+            outputID: DeskCatalog.autoOutputID, sideBase: 30_000))
+    }
+
+    public static func leaseRun(at now: Date = defaultNow) -> DeskRun {
+        DeskCaptureComposer.makeRun(DeskCaptureComposer.RunRecipe(
+            id: uid(3), name: "Lease packet", createdAt: now.addingTimeInterval(-259_200), pages: 12,
+            documentTitles: ["Lease", "Addenda", "Signatures"], blankPages: [], state: .exported,
+            postPlan: .completed([.deskew, .bitonal, .pdfA]),
+            recorded: [.ocr, .language, .keywords, .naming, .format, .deskew, .bitonal, .pdfA],
+            output: demoOutput(
+                "Lease packet.pdf",
+                pages: 12,
+                coin: "PDF/A",
+                finishedAt: now.addingTimeInterval(-250_000)
+            ),
+            outputID: DeskCatalog.autoOutputID, sideBase: 40_000))
+    }
+
+    public static func clinicSide(_ page: Int) -> UUID { uid(20_000 + page) }
+    public static func receiptsSide(_ page: Int) -> UUID { uid(30_000 + page) }
+
+    /* ---------- scenarios for renders and tests ---------- */
+
+    public enum Scenario: String, CaseIterable, Sendable {
+        case ready
+        case readyEmpty
+        case scannerLooking
+        case scannerFailed
+        case scanning
+        case designer
+        case designerNotice
+        case designerScanning
+        case designerFailed
+        case composed
+        case actions
+        case actionsWaiting
+        case finalize
+        case finalizePaused
+        case result
+        case history
+        case historyEmpty
+        case deleting
+        case profiles
+    }
+
+    public static func desk(_ scenario: Scenario, at now: Date = defaultNow, seedOutputs: Bool = false) -> Desk {
+        var desk: Desk
+        if let commands = scripts[scenario] {
+            desk = Desk(state: startState(at: now))
+            play(&desk, commands, at: now)
+        } else {
+            desk = stagedDesk(scenario, at: now)
+        }
+        if seedOutputs { seedBuiltInOutputs(&desk.state) }
+        return desk
+    }
+
+    /// Two read-only rows for UI checks that need a built-in profile to press,
+    /// expand, duplicate or choose: Preflight, the default every run falls back
+    /// to, and a PDF/A archive profile. The shipped catalog holds neither, so
+    /// only a launch that asks (PARS_SEED_OUTPUTS=1) sees them.
+    public static let searchableArchiveOutput = DeskOutputProfile(
+        id: DeskStableID.make("demo.output.Searchable archive"),
+        name: "Searchable archive",
+        format: .pdfa,
+        presets: [],
+        builtIn: true
+    )
+
+    static func seedBuiltInOutputs(_ state: inout DeskState) {
+        let seeded = [DeskCatalog.preflightOutput, searchableArchiveOutput]
+        for profile in seeded where !state.catalog.output.contains(where: { $0.id == profile.id }) {
+            state.catalog.output.append(profile)
+        }
+        if state.selectedOutputID == nil { state.selectedOutputID = DeskCatalog.preflightOutput.id }
+    }
+
+    /// Scenarios reached by replaying commands against the start state.
+    private static var scripts: [Scenario: [DeskCommand]] {
+        [
+            .ready: [],
+            .designer: [.openRun(uid(1)), .select(clinicSide(2), extend: false),
+                        .select(clinicSide(3), extend: true)],
+            // A second scan into the open design: the pages stay on screen and
+            // the scan band reports what the feeder has delivered.
+            .designerScanning: [.openRun(uid(1)), .startScanAppending],
+            // One half carries work the other does not, so the tile has to show
+            // two different step rows to be honest about what it holds.
+            .composed: [.openRun(uid(1)), .select(clinicSide(2), extend: false),
+                        .select(clinicSide(3), extend: true),
+                        .apply(.crop, scope: .side(clinicSide(3))), .composeSelected],
+            .actions: [.openRun(uid(1)), .select(clinicSide(2), extend: false), .toggleActions],
+            .actionsWaiting: [.openRun(uid(1)), .select(clinicSide(2), extend: false),
+                              .apply(.crop, scope: .allKept), .toggleActions],
+            .finalize: [.openRun(uid(2)), .finalizeStart, .openRun(uid(2)), .finalizeStart],
+            .finalizePaused: [.openRun(uid(2)), .finalizeStart, .openRun(uid(2)), .finalizeStart,
+                              .finalizePause],
+            .result: [.openRun(uid(1)), .navigate(.result)],
+            .history: [.navigate(.library)],
+            .deleting: [.navigate(.library), .requestDelete(uid(1))],
+            .profiles: [.openSettings(.profiles)]
+        ]
+    }
+
+    /// Scenarios whose state is built directly rather than replayed.
+    private static func stagedDesk(_ scenario: Scenario, at now: Date) -> Desk {
+        switch scenario {
+        case .readyEmpty:
+            return Desk(state: DeskState(
+                route: .ready,
+                catalog: .standard,
+                scanners: [],
+                discovery: .ready,
+                selectedInputID: DeskBuiltInInput.colorDuplex300.id,
+                selectedOutputID: nil
+            ))
+        case .scannerLooking, .scannerFailed:
+            return scannerDesk(looking: scenario == .scannerLooking, at: now)
+        case .scanning:
+            var state = startState(at: now)
+            state.scan = .scanning(pages: 3, startedAt: now.addingTimeInterval(-8))
+            return Desk(state: state)
+        case .designerNotice:
+            return designerNoticeDesk(at: now)
+        case .designerFailed:
+            return designerFailedDesk(at: now)
+        case .historyEmpty:
+            return Desk(state: DeskState(route: .library, catalog: .standard))
+        default:
+            return Desk(state: startState(at: now))
+        }
+    }
+
+    private static func scannerDesk(looking: Bool, at now: Date) -> Desk {
+        var state = startState(at: now)
+        state.scanners = []
+        state.selectedScannerID = nil
+        if looking {
+            state.discovery = .searching
+        } else {
+            state.discovery = .failed(
+                "Scanner unavailable: Could not read scanner capabilities: "
+                    + "Brother ADS-3100: session open: no confirmation within 7s; "
+                    + "HP DeskJet 5820 series [F9AA45]: session open: no confirmation within 7s"
+            )
+            state.settings.sampleIntake = true
+        }
+        return Desk(state: state)
+    }
+
+    /// Quick Look on drawn sample pages refuses with one waiting
+    /// message: the smallest state the notice band has to draw.
+    private static func designerNoticeDesk(at now: Date) -> Desk {
+        var desk = DemoComposer.desk(.designer, at: now)
+        desk.send(.previewFailed(
+            "These pages were drawn for review, not scanned, so there is no file to open."
+        ), at: now)
+        if let transient = desk.state.notices.confirmation {
+            desk.send(.dismissNotice(transient.id), at: now)
+        }
+        return desk
+    }
+
+    /// A step that stopped, with the reason it gave. The queue popover
+    /// is the only place an operator meets a failure, so the seed holds
+    /// one for Retry and Retry All to act on.
+    private static func designerFailedDesk(at now: Date) -> Desk {
+        var state = DemoComposer.desk(.designer, at: now).state
+        if let index = state.runs.firstIndex(where: { $0.id == uid(1) }) {
+            var run = state.runs[index]
+            let entry = QueueEntry(sideID: clinicSide(2), step: .ocr)
+            run.store.request([.ocr], on: [entry.sideID], at: now)
+            run.store.start(entry, at: now)
+            run.store.fail(
+                entry,
+                message: "The text reader could not read this page: the image came back empty.",
+                at: now
+            )
+            state.runs[index] = run
+        }
+        return Desk(state: state)
+    }
+
+    private static func play(_ desk: inout Desk, _ commands: [DeskCommand], at now: Date) {
+        for command in commands { _ = desk.send(command, at: now) }
+    }
+}
+
+// FILE: DeskCore/DemoScenarioSeed.swift
+import Foundation
+import ParsDesign
+
+/// The deterministic seed the demo scenarios and the capture assembler both build
+/// from: the Brother profile whose name the capture assembler defaults to, and the
+/// fixed identity counter that makes every seeded run, side and document reproduce
+/// byte for byte.
+///
+/// This lives on its own so the capture assembler does not have to depend on the
+/// demo scenarios; both reference this module-internal seed instead, and
+/// `DemoComposer` re-exports both members so its existing call sites keep working.
+enum DemoScenarioSeed {
+    static func uid(_ number: Int) -> UUID {
+        UUID(uuidString: String(format: "00000000-0000-4000-8000-%012X", number))!
+    }
+
+    /// The steps this fixture advertises, matching the ladder the acquisition
+    /// layer falls back to when a unit reports none. A percentage on an input
+    /// profile resolves inside this list, never between two of its values.
+    static let brother = DeskScanner(
+        id: "brother-ads-3100",
+        name: "Brother ADS-3100",
+        hasFlatbed: false,
+        hasFeeder: true,
+        isTWAIN: false,
+        supportedResolutions: [75, 100, 150, 200, 300, 600, 1200]
+    )
+}
+
+// FILE: DeskCore/DeskBuiltInProfiles.swift
+import Foundation
+import CryptoKit
+
+/// The built-in preset ids and shapes the desk catalog is built from.
+///
+/// These are the same facts `ParsAcquire`'s `BuiltInInputProfile` and
+/// `BuiltInOutputProfile` publish, restated here so the desk model does not
+/// link the acquisition module. The ids are derived from the same seeds, and
+/// DeskContractTests checks the two tables still agree, so a preset that changes
+/// in one place cannot drift silently in the other.
+public enum DeskBuiltInInput: String, CaseIterable, Sendable {
+    case colorDuplex300 = "Color Duplex 300"
+    case grayDuplex300 = "Gray Duplex 300"
+    case blackAndWhiteDuplex300 = "B/W Duplex 300"
+    case colorFlatbed300 = "Color Flatbed 300"
+    case grayFlatbed300 = "Gray Flatbed 300"
+    case blackAndWhiteFlatbed300 = "B/W Flatbed 300"
+    case colorDuplex150 = "Color Duplex 150"
+    case grayDuplex150 = "Gray Duplex 150"
+
+    public var id: UUID {
+        DeskStableID.make("builtin.input.\(rawValue)")
+    }
+
+    /// The three facts a desk profile and a live scan both need from a preset.
+    struct Shape {
+        let resolution: Int
+        let colorMode: String
+        let flatbed: Bool
+    }
+
+    var shape: Shape {
+        switch self {
+        case .colorDuplex300: Shape(resolution: 300, colorMode: "color", flatbed: false)
+        case .grayDuplex300: Shape(resolution: 300, colorMode: "gray", flatbed: false)
+        case .blackAndWhiteDuplex300: Shape(resolution: 300, colorMode: "blackAndWhite", flatbed: false)
+        case .colorFlatbed300: Shape(resolution: 300, colorMode: "color", flatbed: true)
+        case .grayFlatbed300: Shape(resolution: 300, colorMode: "gray", flatbed: true)
+        case .blackAndWhiteFlatbed300: Shape(resolution: 300, colorMode: "blackAndWhite", flatbed: true)
+        case .colorDuplex150: Shape(resolution: 150, colorMode: "color", flatbed: false)
+        case .grayDuplex150: Shape(resolution: 150, colorMode: "gray", flatbed: false)
+        }
+    }
+
+    /// The popover's two groups, feeder presets first (KEYSTONE-UX-5 §2.1).
+    public enum Group: String, CaseIterable, Sendable {
+        case duplex = "Duplex"
+        case flatbed = "Flatbed"
+    }
+
+    public var group: Group { shape.flatbed ? .flatbed : .duplex }
+
+    /// Whether this preset captures from the glass rather than the feeder.
+    public var requiresFlatbed: Bool { shape.flatbed }
+
+    /// The preset a fresh install captures with (US-KS33 acceptance 3).
+    public var isDefault: Bool { self == .colorDuplex300 }
+
+    private var colorWord: String {
+        switch shape.colorMode {
+        case "gray": "Grayscale"
+        case "blackAndWhite": "Black and white"
+        default: "Color"
+        }
+    }
+
+    private var sourceWord: String { shape.flatbed ? "Flatbed" : "Duplex" }
+
+    /// The concise spec line a popover row shows. Middle dots, never dashes.
+    public var specLine: String {
+        "\(colorWord) · \(sourceWord) · \(shape.resolution) dpi"
+    }
+
+    /// The same spec with commas, for accessibility values.
+    public var specPhrase: String {
+        "\(colorWord), \(sourceWord), \(shape.resolution) dpi"
+    }
+
+    /// The order the popover lists: duplex 300s, duplex 150s, then flatbed 300s.
+    public static var displayOrder: [DeskBuiltInInput] {
+        [.colorDuplex300, .grayDuplex300, .blackAndWhiteDuplex300, .colorDuplex150, .grayDuplex150,
+         .colorFlatbed300, .grayFlatbed300, .blackAndWhiteFlatbed300]
+    }
+
+    /// Why this preset cannot capture on the scanner, or nil when it can.
+    /// Only the source is gated: resolution snaps to the device's advertised
+    /// ladder at scan time, so a preset's nominal dpi never disables a row.
+    public func unavailableReason(on scanner: DeskScanner?) -> String? {
+        guard let scanner else { return nil }
+        if shape.flatbed, !scanner.hasFlatbed {
+            return "Unavailable. This scanner has no flatbed."
+        }
+        if !shape.flatbed, !scanner.hasFeeder {
+            return "Unavailable. This scanner has no document feeder."
+        }
+        if !shape.flatbed, scanner.supportsDuplex == false {
+            return "Unavailable. This scanner's feeder scans one side only."
+        }
+        return nil
+    }
+}
+
+enum DeskBuiltInOutput: String, CaseIterable, Sendable {
+    case sequentialPDF = "Sequential PDF"
+    case batchPDF = "Batch PDF"
+    case auto = "Auto"
+
+    var id: UUID {
+        switch self {
+        case .auto: UUID(uuidString: "5F0D2C4E-6E0A-4C11-9F37-2A6E5D1C8B03")!
+        case .sequentialPDF, .batchPDF: DeskStableID.make("builtin.output.\(rawValue)")
+        }
+    }
+}
+
+/// The deterministic identity rule `ParsAcquire` uses for its built-in
+/// presets. Both tables must derive the same UUID from the same seed.
+enum DeskStableID {
+    static func make(_ seed: String) -> UUID {
+        var bytes = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+}
+
+// FILE: DeskCore/DeskCaptureComposer.swift
+import Foundation
+import ParsDesign
+
+/// Assembles the run a capture produces. The live-scan seam hands over the pages
+/// acquisition delivered (or a page count for the review demo) together with the
+/// frozen output profile, and this type turns them into a draft run whose sides
+/// keep the file names, blank verdicts and source digests capture gave them. This
+/// is production capture assembly, not fixture data: `DemoComposer` keeps the
+/// sample scenarios and calls back into `makeRun` for its history fixtures.
+public enum DeskCaptureComposer {
+
+    public enum PostPlan: Sendable {
+        case completed([ProcessingStep])
+        case queued([ProcessingStep])
+        case mixed(completed: [ProcessingStep], queued: [ProcessingStep])
+
+        /// Every step the plan names, in the order it names them.
+        var steps: [ProcessingStep] {
+            switch self {
+            case .completed(let list): return list
+            case .queued(let list): return list
+            case .mixed(let done, let waiting): return done + waiting
+            }
+        }
+
+        /// The steps still waiting, which is the only state a plan can ask for
+        /// besides finished.
+        var pending: [ProcessingStep] {
+            switch self {
+            case .completed: return []
+            case .queued(let list): return list
+            case .mixed(_, let waiting): return waiting
+            }
+        }
+    }
+
+    /// Everything `makeRun` needs to assemble a run. The memberwise initializer
+    /// keeps the labels and defaults the old parameter list had.
+    struct RunRecipe {
+        var id: UUID
+        var name: String
+        var createdAt: Date
+        var pages: Int
+        var documentTitles: [String]
+        var blankPages: Set<Int>
+        var state: DeskRunState
+        var postPlan: PostPlan
+        var recorded: [ProcessingStep]
+        var output: DeskOutput?
+        var outputID: UUID
+        var sideBase: Int
+        /// Fresh identities for pages added to an existing run. A scan that is
+        /// appended to a design must not reuse the identities of the scan that
+        /// opened it, so the caller supplies a UUID per page.
+        var sideIDs: [UUID] = []
+        var sourceNames: [String]?
+        /// The hash of each delivered file, page by page. Nil is a demo run,
+        /// whose pages have no files; an empty entry is a file that was not read.
+        var digests: [String]?
+        /// Documents a capture brings with it. A demo run keeps its fixture
+        /// identities; a captured run supplies fresh ones.
+        var documentIDs: [UUID] = []
+        var scannerName: String = DemoScenarioSeed.brother.name
+        var inputProfileID: UUID = DeskBuiltInInput.colorDuplex300.id
+    }
+
+    static func makeRun(_ recipe: RunRecipe) -> DeskRun {
+        let id = recipe.id, name = recipe.name, createdAt = recipe.createdAt, pages = recipe.pages
+        let documentTitles = recipe.documentTitles, blankPages = recipe.blankPages, state = recipe.state
+        let postPlan = recipe.postPlan, recorded = recipe.recorded, output = recipe.output
+        let outputID = recipe.outputID, sideBase = recipe.sideBase, sideIDs = recipe.sideIDs
+        let sourceNames = recipe.sourceNames, digests = recipe.digests
+        let suppliedDocumentIDs = recipe.documentIDs
+        let scannerName = recipe.scannerName, inputProfileID = recipe.inputProfileID
+        let documentIDs = documentTitles.indices.map { index in
+            suppliedDocumentIDs.indices.contains(index)
+                ? suppliedDocumentIDs[index]
+                : DemoScenarioSeed.uid(10_000 + index * 100)
+        }
+        var sides: [DeskSide] = []
+        var documents: [DeskDocument] = documentTitles.indices.map { index in
+            DeskDocument(id: documentIDs[index], title: documentTitles[index], sideIDs: [])
+        }
+        var queues: [SideProcessingQueue] = []
+
+        // A demo page shows the work its run was asked for and nothing else: the run's own
+        // steps, in its order, each finished unless the scenario holds it back. A step
+        // nobody selected, or one this build cannot run, is absent rather than marked done.
+        var asked = recorded.filter { $0.deskIsAvailable }
+        for step in postPlan.steps where !asked.contains(step) && step.deskProfileRunnable { asked.append(step) }
+        let jobs = asked.map { step -> ProcessingJob in
+            postPlan.pending.contains(step)
+                ? ProcessingJob(step: step, state: .queued, requestedAt: createdAt)
+                : ProcessingJob(step: step, state: .completed, requestedAt: createdAt,
+                                startedAt: createdAt, finishedAt: createdAt.addingTimeInterval(9))
+        }
+        for page in 1...pages {
+            let documentIndex = min(documentTitles.count - 1, (page - 1) * documentTitles.count / pages)
+            let sideID = sideIDs.indices.contains(page - 1) ? sideIDs[page - 1] : DemoScenarioSeed.uid(sideBase + page)
+            let blank = blankPages.contains(page)
+            let digest = digests.map { $0.indices.contains(page - 1) ? $0[page - 1] : "" }
+                ?? String(repeating: String(format: "%02X", (page * 17) % 255), count: 32)
+            sides.append(DeskSide(
+                id: sideID, pageNumber: page, documentID: documentIDs[documentIndex],
+                blank: blank, removed: blank,
+                sourceName: sourceNames.flatMap { page - 1 < $0.count ? $0[page - 1] : nil }
+                    ?? String(format: "Scan_%03d.tif", page),
+                digest: digest))
+            documents[documentIndex].pages.append(DeskPage(sideID: sideID))
+            if !blank { queues.append(SideProcessingQueue(sideID: sideID, jobs: jobs)) }
+        }
+
+        return DeskRun(
+            id: id, name: name, createdAt: createdAt, scannerName: scannerName,
+            inputProfileID: inputProfileID, outputProfileID: outputID, state: state,
+            store: ProcessingStore(queues: queues), sides: sides, documents: documents,
+            activeDocumentID: documentIDs.first, recorded: recorded,
+            originalDocuments: documents, output: output)
+    }
+
+    public static func scanRun(
+        _ run: DeskRun,
+        pages: Int,
+        settings: DeskSettings,
+        at now: Date,
+        sideIDs: [UUID] = []
+    ) -> DeskRun {
+        // A scan delivers pages, not documents. The operator draws the boundary,
+        // so a batch lands in one document no matter how many pages it holds.
+        return makeRun(RunRecipe(
+            id: run.id, name: run.name, createdAt: run.createdAt, pages: pages,
+            documentTitles: ["Document 1"], blankPages: pages >= 8 ? [8] : [], state: .draft,
+            postPlan: .completed([]), recorded: [], output: nil, outputID: run.outputProfileID,
+            sideBase: 50_000, sideIDs: sideIDs))
+    }
+
+    /// Builds the run from the pages a live scan delivered, so each side keeps
+    /// the file name, blank verdict and source digest acquisition gave it. The
+    /// pages land in one document, exactly like the simulated composer, and the
+    /// run starts with no work on them: acquisition performs nothing on its own,
+    /// so the output profile the scan chose is what queues the steps.
+    public static func scanRun(
+        _ run: DeskRun,
+        captured: [DeskAcquiredPage],
+        settings: DeskSettings,
+        at now: Date,
+        sideIDs: [UUID] = []
+    ) -> DeskRun {
+        let pages = captured.count
+        // A capture carries its own identities: two scans of one feeder must not
+        // look like pages of one run, and a captured document is never a fixture.
+        let resolvedSideIDs = sideIDs.isEmpty ? (0..<pages).map { _ in UUID() } : sideIDs
+        return makeRun(RunRecipe(
+            id: run.id, name: run.name, createdAt: run.createdAt, pages: pages,
+            documentTitles: ["Document 1"],
+            blankPages: Set(captured.enumerated().filter(\.element.blank).map { $0.offset + 1 }),
+            state: .draft, postPlan: .completed([]), recorded: [], output: nil,
+            outputID: run.outputProfileID, sideBase: 60_000, sideIDs: resolvedSideIDs,
+            sourceNames: captured.map(\.fileName), digests: captured.map(\.digest),
+            documentIDs: [UUID()], scannerName: run.scannerName, inputProfileID: run.inputProfileID))
+    }
+}
+
+// FILE: DeskCore/DeskCommand.swift
+import Foundation
+import ParsDesign
+
+/* ---------- inputs and outputs of the module ---------- */
+
+public enum DeskCommand: Sendable, Equatable {
+    case navigate(DeskRoute)
+    /// Shows the Settings window at one pane.
+    case openSettings(DeskSettingsPane)
+    case discover
+    case discovered([DeskScanner])
+    case discoveryFailed(String)
+    case chooseScanner(String)
+    case chooseInput(UUID)
+    /// Selects the next scan's output without changing an open design.
+    case chooseScanOutput(UUID)
+    /// Changes only the open design, adding missing preset work without reruns.
+    case chooseOutput(UUID)
+    /// The one global quality, chosen in General settings. A scan resolves its dpi
+    /// to the nearest step the connected scanner advertises.
+    case setQuality(DeskQualityLevel)
+    case toggleAutoScan
+    case toggleHardware
+    /// Launch settings. A live build opens with the hardware path on and the
+    /// real output folder, rather than starting from preview defaults.
+    case setHardware(Bool)
+    /// Captures from the flatbed on a scanner that also has a feeder, so a platen holding
+    /// several prints is scanned whole.
+    case setPrefersFlatbed(Bool)
+    /// No device is available, so Scan produces sample pages while every later
+    /// stage stays real. The controller clears it as soon as discovery finds one.
+    case setSampleIntake(Bool)
+    case setDestination(String)
+    /// The operator's own boundary words, handed to the segmenter beside the
+    /// kind vocabulary. Nil and empty both read as no instruction.
+    case setSegmentInstruction(String?)
+    /// The operator's document-type vocabulary beyond the built-in kinds.
+    case setSegmentKinds([DeskSegmentKindSetting])
+    /// The thresholds the segmenter uses when it scores boundaries and merges.
+    /// Written through at once (no Save), so the next sort reads the new value.
+    case setSegmentThresholds(DeskSegmentationThresholds)
+    /// The Splitting card's Restore defaults: resets the three learned-type bars and
+    /// leaves the heuristic's cut, merge and note bars as stored (they have no row there).
+    case restoreLearnedTypeThresholds
+    /// Shows or clears the live segmentation preview on the designer. Transient:
+    /// this command never persists anything (ADR 0017).
+    case setSegmentationPreview(DeskSegmentationPreview?)
+    case setHistoryQuery(String)
+    /// The Documents list's filter: matched against file name, run name,
+    /// scanner, output profile, coin and on-disk state.
+    case setDocumentsQuery(String)
+    /// Library filters and grouping, held in core state so every window agrees.
+    /// Each one that changes state ends in `.persistFilters`.
+    case toggleFilterValue(DeskFilterScope, DeskFilterField, String)
+    case removeFilterCriterion(DeskFilterScope, DeskFilterField)
+    case clearFilters(DeskFilterScope)
+    case setFilterMatch(DeskFilterScope, DeskFilterMatch)
+    case setGrouping(DeskFilterScope, DeskGrouping)
+    case setSort(DeskFilterScope, DeskSort)
+    case applySavedFilter(DeskFilterScope, UUID?)
+    case saveFilter(DeskFilterScope, String)
+    case updateSavedFilter(UUID)
+    case renameSavedFilter(UUID, String)
+    case deleteSavedFilter(UUID)
+    /// Saved views: a filter reference, sort and grouping per scope. Nil or the active id clears the active view.
+    case saveView(DeskFilterScope, String), applyView(DeskFilterScope, UUID?), updateView(UUID)
+    case renameView(UUID, String), deleteView(UUID)
+    /// The condition sheet's Save: replaces the scope's applied criteria whole.
+    case replaceFilterCriteria(DeskFilterScope, DeskFilterCriteria)
+
+    case startScan
+    /// Scans more pages into the open design instead of starting a new run.
+    case startScanAppending
+    /// Starts importing external files (images or PDFs) into a design.
+    case startFileImport(appendID: UUID? = nil)
+    /// Reports the running file import's total page count once counted.
+    case fileImportExpected(pages: Int)
+    case scanPage
+    /// A page a live acquisition actually delivered, with the file it was saved
+    /// to. The simulated driver sends `.scanPage`; a device sends this.
+    case acceptPage(DeskAcquiredPage)
+    case finishScan
+    case cancelScan
+    case scanFailed(String)
+    /// The device faulted after pages landed: the run and its pages are kept (US-KS32).
+    case scanInterrupted(fault: DeskHardwareFault, rawCode: String? = nil, message: String? = nil)
+    /// Dismisses a zero-page scan failure banner on Ready (DEF-059).
+    case dismissScanFailure
+    /// Continues an interrupted scan, appending to the same run.
+    case resumeInterruptedScan
+    /// Ends an interrupted scan with the pages already captured.
+    case finishInterruptedScan
+    /// Asks before discarding an interrupted run; the only deleting path.
+    case requestDiscardInterruptedScan
+    case cancelDiscardInterruptedScan
+    case confirmDiscardInterruptedScan
+    /// The operator says the jam or open cover behind an interruption is cleared (US-KS30).
+    case confirmScannerFaultCleared
+
+    case openRun(UUID)
+    /// Opens one document of a run read-only on the Document screen; nil opens the run's first document.
+    case openDocument(runID: UUID, documentID: UUID?)
+    /// Leaves the Document screen for the Library.
+    case closeDocument
+    case rebuildRun(UUID)
+    /// The queue a saved design left behind resumes when the desk opens. The composition
+    /// root sends this once, when it can apply the effects.
+    case resumeQueuedWork
+    /// Open a past run's written receipt in the result route.
+    case showRunReceipt(UUID)
+    /// The metered receipt the `.loadRunReceipt` effect read for a run (US-KS37).
+    case runReceiptLoaded(UUID, DeskRunReceipt)
+    case requestDelete(UUID)
+    case cancelDelete
+    case confirmDelete
+
+    case select(UUID, extend: Bool)
+    case selectRange(target: UUID)
+    /// A click on a tile. A page that already holds the whole selection is let go, so a
+    /// second click deselects it.
+    case togglePageSelection(UUID)
+    /// Lets go of one page without touching the rest of the selection: the
+    /// double-click on a tile, and the menu row on a page already in the set.
+    case deselectPage(UUID)
+    /// Selects every kept page in one document by identity, so two documents
+    /// that share a title can never select each other's pages.
+    case selectDocument(UUID)
+    /// The document header's one control, read as a group checkbox: none selects
+    /// the document, part selects the rest of it, all clears only its pages.
+    case toggleDocumentSelection(UUID)
+    case selectAllKept
+    case clearSelection
+    case moveSelection(earlier: Bool)
+    case shiftSelection(earlier: Bool)
+    case chooseDocument(earlier: Bool)
+    case removePage(UUID)
+    case restorePage(UUID)
+    /// Takes a whole set of pages out of the output as one reversible change: "Remove
+    /// from output" means every selected page. Undo puts a set back, so there is no
+    /// batch restore command.
+    case removePages([UUID])
+    /// Space on a page: show the file that page was scanned from at its own
+    /// resolution, which is the one thing the tile's thumbnail cannot do.
+    case previewPage(UUID)
+    /// The surface could not find the page's file on disk, so the key has to
+    /// say so instead of pressing silently.
+    case previewFailed(String)
+    case escapeFromDesign
+    case toggleActions
+    case toggleSettingsLog
+    case toggleSheetOrder
+    case zoomIn
+    case zoomOut
+    case setDesignerZoom(DeskZoomLevel)
+    case nudgeSide(UUID, earlier: Bool)
+    /// A drag: move one page to a slot in another document. The index is the slot
+    /// before the move, where the view drew the insertion line.
+    case movePage(UUID, intoDocument: UUID, slot: Int)
+    /// A drag onto empty canvas: the page leaves its document and starts a new
+    /// one at the end of the design, because the operator dropped it where no
+    /// document is.
+    case movePageToNewDocument(UUID)
+    /// A drag that carries a whole selection: every named page moves as one block, in
+    /// arrangement order. The view sends identities, not "the selection", so a drag that
+    /// outlives a re-render cannot move pages the operator did not pick up.
+    case movePages([UUID], intoDocument: UUID, slot: Int)
+    /// A multi-page drop on empty canvas: every named page starts one new
+    /// document at the end of the design.
+    case movePagesToNewDocument([UUID])
+    case composeSelected
+    case ungroupPage(UUID)
+    case mergeIntoPrevious(UUID)
+    case mergeSideBySide(UUID)
+    case splitDocument(UUID, sideID: UUID)
+    /// Rebuilds the open run's documents from the groups the segmenter
+    /// proposed. One undo restores the pre-segmentation arrangement. The engine
+    /// and fellBack fields record who answered and whether the provider was
+    /// refused, and the words fields record whose reading of the pages the sort
+    /// rested on, so the corpus export can report what was proposed.
+    case applySegmentation(
+        runID: UUID, engine: String, fellBack: String, wordsEngine: String?,
+        wordsFellBack: String, groups: [DeskSegmentGroup], thresholds: DeskSegmentationThresholds? = nil
+    )
+    /// Why the surface's segmentation job did not get the provider it asked
+    /// for. The sort it applied is the heuristic's; the operator hears both
+    /// facts rather than one of them silently.
+    case segmentationFellBack(String)
+    /// Marks one document as an example of a kind. The controller gathers the
+    /// feature prints and stores the exemplars; the reducer records the kind
+    /// on the document and announces the count.
+    case learnDocument(documentID: UUID, kind: String, exampleCount: Int)
+    /// Why the desk could not take a document's pages as examples. The surface gathers the
+    /// prints and hits the refusal there; the reducer only raises the reason, like
+    /// segmentationFellBack does for the sorter.
+    case learnRefused(String)
+    case undoArrangement
+    /// Puts back the arrangement or keep change that undo just withdrew.
+    case redoArrangement
+    /// Puts every page back in the order and grouping it was captured in.
+    case resetArrangement
+    /// Splits one flatbed platen side into the prints the splitter found. The parent is
+    /// taken out of the output and stays in the run; each child names it as its
+    /// `splitParentSideID`. One undo puts the single platen side back.
+    case splitFlatbedPhotos(UUID, children: [DeskSplitChild])
+    case apply(ProcessingStep, scope: DeskScope)
+    /// The same ask, with the reader the operator picked for this one step: a model read of a
+    /// page the built-in reader may not cope with. The key is an `AIEngine.storageKey`; the
+    /// choice rides on the job, so a re-run keeps it and the settings engine is untouched.
+    case applyWithReader(ProcessingStep, reader: String, scope: DeskScope)
+    /// Puts one failed step back in the queue it stopped in. Work that is
+    /// queued, running or finished is not touched.
+    case retryFailedStep(ProcessingStep, side: UUID)
+    case originTranslationCancelled(run: UUID, side: UUID)
+    /// Puts every failed step in the open design back in the queue.
+    case retryAllFailedSteps
+    /// How one document's file is named. Naming belongs to the document, so a
+    /// run that writes several files can name each one from its own pages.
+    case setDocumentName(UUID, DeskNameFormat)
+    /// Quarter-turns only: 90, 180 or 270; 0 clears the choice.
+    case setRotation(Int)
+    // A Crop rectangle and a Deskew angle parameter were declared here without ever being sent or
+    // handled; they came back out so this enum matches the reducer, and they return with their
+    // steps, not ahead of them.
+    /// How hard the Compress step squeezes, which is one choice for the run.
+    case setCompression(DeskCompression)
+    case undo
+    case redo
+    case removeSide(UUID)
+    case restoreSide(UUID)
+    /// Keeps a print's merged back as its own page again; undo restores the merge.
+    case unmergeVerso(UUID)
+    /// Adopts one indexed photo on explicit operator command. Not on the undo stack.
+    case adoptPhotoAsset(UUID)
+
+    case finalizeStart
+    case finalizeSelection
+    case finalizePause
+    case finalizeResume
+    case finalizeLeave
+    /// Ends a finalize session without writing. This is the exit the refusal
+    /// messages promise: while a queue waits to be written, nothing else can
+    /// delete, scan, open or rebuild, and only a write clears it.
+    case finalizeAbandon
+    /// Closes the open design and returns to the Library. With `discardWork`
+    /// false the run keeps working in the background, its write included; with
+    /// true it is `discardRun` on the open run.
+    case closeDesign(discardWork: Bool)
+    /// Starts the write of a run that is not open, scope all. A run already
+    /// writing is left alone.
+    case writeRun(UUID)
+    /// Cancels every pending step of a run and ends its finalize session.
+    /// Scans and pages stay. Refused while the file is being written.
+    case discardRun(UUID)
+    /// Opens a page's own screen over the design it belongs to. The screen is
+    /// part of the desk's navigation stack, held in the model rather than in
+    /// one surface, so leaving for another tab puts the screen away and
+    /// returning to the Desk restores it.
+    case openPage(UUID)
+    /// Opens a run as `openRun` does, then the page screen on its first page
+    /// with a side, in one dispatch. A run with no such page, or one diverted
+    /// away from Design, ends as `openRun` alone would.
+    case openRunPage(UUID)
+    /// Puts the page's own screen away. The design underneath is untouched:
+    /// this is one screen back out of a page, not out of the desk.
+    case closePage
+    case finalizeRetry
+    case finalizeWrite
+    /// Cancels an in-flight write without discarding the design or the run.
+    /// The queue stays live and the operator can edit, re-run or write again.
+    case finalizeCancelWrite
+    /// Skips every pending (and, by default, failed) step in the finalize
+    /// queue so the desk can proceed to writing with whatever is already
+    /// done.
+    case finalizeSkip
+    case stepStarted(UUID, ProcessingStep)
+    case stepProgress(run: UUID, side: UUID, step: ProcessingStep, attempt: UUID, progress: DeskProcessingProgress)
+    case stepCompleted(UUID, ProcessingStep)
+    case preflightCompleted(UUID, DeskPreflightPlan)
+    case stepFailed(UUID, ProcessingStep, String)
+    /// Settles a running step as skipped with a reason: a degradable enrichment no engine could
+    /// produce in time. The queue advances and the file can be written without intervention.
+    case stepSkipped(UUID, ProcessingStep, String)
+    /// Settles a step that is queued OR running — a cancelled batch must leave no
+    /// zombie-queued jobs, which `stepFailed` cannot reach (it only accepts running).
+    case stepCancelled(UUID, ProcessingStep, String)
+    /// The segmentation batch takes ownership of the sides it covers: it stamps queued `.segment`
+    /// jobs running and records the covered set under the sides' run in `segmentationBatchSides`.
+    /// The batch is the only owner that may start a `.segment` step.
+    case beginSegmentBatch([UUID])
+    /// The run's segmentation batch ended: releases that run's claim and no other run's.
+    case endSegmentBatch(UUID)
+    case wrote(runID: UUID, files: [DeskOutputFile], simulated: Bool, coin: String? = nil)
+    case writeFailed(runID: UUID, String)
+    case createOutputProfile(
+        name: String, format: DeskFormat, presets: [ProcessingStep],
+        namingPattern: String?, namingStyle: DeskNameStyle?,
+        autoTranslateForeignPages: Bool? = nil, autoSynthesizeSteps: Bool? = nil)
+    case updateOutputProfile(
+        UUID, name: String, format: DeskFormat, presets: [ProcessingStep],
+        namingPattern: String?, namingStyle: DeskNameStyle?,
+        autoTranslateForeignPages: Bool? = nil, autoSynthesizeSteps: Bool? = nil)
+    case deleteOutputProfile(UUID)
+    case duplicateOutputProfile(UUID)
+    /// An input profile names the capture shape a scan should follow. Colour and
+    /// source stay the built-in preset's own. Resolution is the operator's, but
+    /// only as a percentage of the scanner's maximum dpi: the desk translates it
+    /// to a step the connected device advertises, so a profile can never promise
+    /// a resolution no unit would honour.
+    case createInputProfile(name: String, baseInputID: UUID, resolutionPercent: Int?)
+    case updateInputProfile(UUID, name: String, baseInputID: UUID, resolutionPercent: Int?)
+    case deleteInputProfile(UUID)
+    case duplicateInputProfile(UUID)
+
+    case dismissNotice(UUID)
+    case dismissAllNotices
+    case keepNoticeVisible(UUID)
+    case noticeExpired(UUID, deadline: Date)
+    case setConfirmationsStayVisible(Bool)
+    /// The appearance the operator chose: follow the Mac, or hold it to light or
+    /// dark whatever the Mac is doing.
+    case setAppearance(DeskAppearanceMode)
+    /// The folder reconcile finished: the Library it read from the folder and the
+    /// presence answer for run-named rows. Sent from the controller after an async
+    /// reconcile; the reducer stores both on the transient fields the readout reads.
+    case libraryReconciled(DeskLibrary, DeskDocumentSync)
+    /// The custody check finished for one file. The controller re-hashed
+    /// the retained sources off the main actor; the reducer raises the answer as a
+    /// notice — a confirmation when the record is complete and every source matched,
+    /// a problem naming each gap otherwise.
+    case custodyChecked(DeskCustodyReport)
+    /// Selects a library document row (or clears the selection). The detail
+    /// readout is derived from the selected row and any facts read on demand;
+    /// selecting never mutates a file (G-6).
+    case selectLibraryDocuments(Set<UUID>)
+    /// Facts read from a library document, recorded for its detail readout.
+    case setLibraryDocumentFacts(documentID: UUID, facts: DeskLibraryDocumentFacts)
+    /// Operator-confirmed per-document adoption into custody.
+    /// Never issued in bulk or from a folder watcher (G-6, §8).
+    case adoptLibraryDocument(UUID)
+    /// The per-document adoption finished with an updated facts readout or a
+    /// named refusal reason.
+    case libraryDocumentAdopted(documentID: UUID, filename: String, facts: DeskLibraryDocumentFacts)
+    case libraryDocumentAdoptionRefused(filename: String, reason: String)
+    /// The operator asked to open one Library document in the Design surface it already uses,
+    /// out of the pages the file itself holds. Nothing is written by the command:
+    /// the document is verified page by page first, which is why this one cannot promise a
+    /// design. The refusal then names the page that stopped it.
+    case editLibraryDocument(UUID)
+    /// Every page re-extracted to the codestream digest the file records, and every page is
+    /// filed in the page store as a side's source. The reducer builds the design from these
+    /// sides, one per page, and carries the file's own path so the export replaces it.
+    case libraryDocumentReopened(DeskReopenedDocument)
+    /// Verification stopped before a single page was extracted. The reason is the refusal's own
+    /// sentence, which names the page when a page is what failed.
+    case libraryDocumentEditRefused(filename: String, reason: String)
+    /// The operator asked to put one Library document back to the version its own record
+    /// names. Reverting is an append, not an erasure: the record of the change
+    /// being undone stays in the file, and the newest entry of the longer record names the
+    /// change and the entry that undoes it.
+    case revertLibraryDocument(UUID)
+    /// The document reads as the kept version plus the entry recording the revert.
+    case libraryDocumentReverted(documentID: UUID, filename: String, facts: DeskLibraryDocumentFacts)
+    /// Nothing changed on disk. The reason is the refusal's own sentence, which says whether
+    /// there was no recorded change to undo or the version to restore is not in the store.
+    case libraryDocumentRevertRefused(filename: String, reason: String)
+    /// The operator edited one Library document's metadata on the detail and pressed Save
+    /// The payload is what each field showed at that moment, keyed by the name the
+    /// file uses for it. The reducer keeps only the fields that differ from what the file carries,
+    /// so a save that changed nothing writes nothing (NFR-9).
+    case editLibraryDocumentMetadata(documentID: UUID, fields: [String: String])
+    /// The changed fields are in the file in both spellings, and the bytes as they stood before
+    /// are in the version store, so Revert can undo this change. `facts` is the file
+    /// read back afterwards and carries the fields it could not hold; `warning` is what
+    /// the writer had to say about the write, word for word.
+    case libraryDocumentMetadataEdited(
+        documentID: UUID, filename: String, facts: DeskLibraryDocumentFacts, warning: String
+    )
+    /// Nothing on disk changed, so the detail keeps the values it showed before the save. The
+    /// reason is the refusal's own sentence.
+    case libraryDocumentMetadataEditRefused(filename: String, reason: String)
+}
+
+extension DeskCommand {
+    /// Whether this command is refused while the output profile editor is
+    /// presented. Starting a scan or a finalize step would act on a profile the
+    /// operator is still editing, and a photo Adopt writes a file on disk while a
+    /// sheet is up, so those six wait for the editor to close.
+    /// Every other command passes through unchanged.
+    public var isRefusedWhileProfileEditorOpen: Bool {
+        switch self {
+        case .startScan, .startScanAppending, .finalizeStart, .finalizeSelection, .finalizeWrite, .adoptPhotoAsset:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// FILE: DeskCore/DeskCore+Arrangement.swift
+import Foundation
+import ParsDesign
+
+extension Desk {
+    /* ---------- arrangement ---------- */
+
+    /// The name a page goes by in a message: one page names one number, a grouped
+    /// page names both halves.
+    private func pageLabel(_ page: DeskPage, in run: DeskRun) -> String {
+        let numbers = page.sideIDs.compactMap { run.side($0)?.pageNumber }
+        guard page.isComposite else { return "page \(numbers.first ?? 0)" }
+        return "pages \(numbers.map(String.init).joined(separator: " and "))"
+    }
+
+    /// What the design holds right now, in the three places a change can reach:
+    /// the arrangement, which pages are in the output, and the work each page
+    /// carries. Captured before an edit so undo has something whole to put back.
+    func designSnapshot(of run: DeskRun) -> DeskDesignSnapshot {
+        DeskDesignSnapshot(documents: run.documents, sides: run.sides, queues: run.store.queues)
+    }
+
+    /// What an edit was, named from what it changed rather than from a label the
+    /// call site has to invent, so the undo message cannot describe the wrong
+    /// kind of change.
+    func designEditName(before: DeskDesignSnapshot, after: DeskDesignSnapshot) -> String {
+        guard before.sides != after.sides else { return "the arrangement change" }
+        let known = Set(before.sides.map(\.id))
+        let splitChildren = after.sides.filter { !known.contains($0.id) && $0.splitParentSideID != nil }.count
+        if splitChildren > 0 { return "splitting a platen into \(splitChildren) photos" }
+        let takenOut = after.sides.filter { side in
+            guard let was = before.sides.first(where: { $0.id == side.id }) else { return false }
+            return !was.removed && !was.blank && (side.removed || side.blank)
+        }.count
+        let putBack = before.sides.filter { side in
+            guard let now = after.sides.first(where: { $0.id == side.id }) else { return false }
+            return (side.removed || side.blank) && !now.removed && !now.blank
+        }.count
+        if takenOut > 0, putBack == 0 { return "taking out \(takenOut) page\(takenOut == 1 ? "" : "s")" }
+        if putBack > 0, takenOut == 0 { return "putting back \(putBack) page\(putBack == 1 ? "" : "s")" }
+        return "changing which pages are in the output"
+    }
+
+    /// Records one reversible design edit, stores the run, says it once.
+    mutating func recordDesignEdit(
+        _ before: DeskDesignSnapshot,
+        _ run: DeskRun,
+        at index: Int,
+        now: Date,
+        notice: KeepNotice
+    ) -> [DeskEffect] {
+        let after = designSnapshot(of: run)
+        state.designSteps.append(DeskDesignEdit(
+            runID: run.id,
+            recordedAt: now,
+            name: designEditName(before: before, after: after),
+            before: before,
+            after: after
+        ))
+        state.designRedoSteps = []
+        state.runs[index] = run
+        raise(notice.text, notice.kind, at: now)
+        return [.persist(run.id)]
+    }
+
+    @discardableResult
+    mutating func commitArrangement(
+        _ before: DeskDesignSnapshot,
+        _ run: inout DeskRun,
+        at index: Int,
+        now: Date,
+        word: String
+    ) -> [DeskEffect] {
+        reconcile(&run)
+        if let active = run.activeDocumentID,
+           !run.documents.contains(where: { $0.id == active }) {
+            run.activeDocumentID = run.documents.last?.id
+        }
+        return recordDesignEdit(before, run, at: index, now: now, notice: KeepNotice(text: word, kind: .info))
+    }
+
+    /// Puts one of the three places a design edit can reach back the way it was,
+    /// and keeps the queue's own history out of it: only the sides the edit
+    /// touched get their recorded work back.
+    ///
+    /// A side that was out of the store had no live task running for it, so its
+    /// snapshot reopens queued rather than claiming a run that no longer exists.
+    /// The caller starts those sides again; the returned ids are the ones that
+    /// need it.
+    @discardableResult
+    private func restore(_ snapshot: DeskDesignSnapshot, into run: inout DeskRun) -> [UUID] {
+        var revived: [UUID] = []
+        let queues = snapshot.queues.map { queue -> SideProcessingQueue in
+            guard run.store.queue(for: queue.sideID) == nil else { return queue }
+            revived.append(queue.sideID)
+            return queue.revived()
+        }
+        run.documents = snapshot.documents
+        run.sides = snapshot.sides
+        run.store.restore(queues)
+        return revived
+    }
+
+    /// A design edit moved the pages under the cursor, so the mark can name a
+    /// side that is no longer in the arrangement. Blank faces are the only ones
+    /// dropped: a page taken out of the output keeps the cursor, because that is
+    /// the page the operator has to be able to put back.
+    private mutating func trimSelection(toSidesOf run: DeskRun) {
+        let surviving = Set(run.sides.filter { !$0.blank }.map(\.id))
+        state.selection.formIntersection(surviving)
+        if let anchor = state.selectionAnchor, !surviving.contains(anchor) {
+            state.selectionAnchor = state.selection.first
+        }
+    }
+
+    /// One position earlier or later in the whole arrangement. A grouped page
+    /// moves as the unit the operator made it, and crossing a document boundary
+    /// leaves both documents the size they were.
+    mutating func nudge(_ sideID: UUID, earlier: Bool, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let page = run.page(containingSide: sideID),
+              let position = run.allPages.map(\.id).firstIndex(of: page.id) else {
+            return refuse("That page is not in a document.", at: now)
+        }
+        let order = run.allPages.map(\.id)
+        let target = earlier ? position - 1 : position + 1
+        guard order.indices.contains(target) else {
+            return refuse(earlier ? "That page is already first." : "That page is already last.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        var moved = order
+        moved.remove(at: position)
+        moved.insert(page.id, at: target)
+        let pages = Dictionary(uniqueKeysWithValues: run.allPages.map { ($0.id, $0) })
+        let counts = run.documents.map(\.pages.count)
+        var cursor = 0
+        for document in run.documents.indices {
+            let take = counts[document]
+            let end = Swift.min(cursor + take, moved.count)
+            let ids = Array(moved[cursor..<end])
+            run.documents[document].pages = ids.compactMap { pages[$0] }
+            cursor += take
+        }
+        return commitArrangement(before, &run, at: index, now: now,
+                                 word: "Moved \(pageLabel(page, in: run)) \(earlier ? "earlier" : "later").")
+    }
+
+    /// Drag-and-drop is the pointer's version of the same arrangement edit the
+    /// arrow keys and the Document menu make. A drag carries one page or a whole
+    /// selection; the pages land as one block in arrangement order and take the
+    /// slot the operator dropped them on, and every later page renumbers off the
+    /// arrangement. Dropping a block back where it already sits is a no-op
+    /// rather than an undo entry.
+    mutating func movePages(
+        _ pageIDs: [UUID],
+        intoDocument documentID: UUID,
+        at slot: Int,
+        at now: Date
+    ) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        let moving = pagesForDrag(pageIDs, in: run, at: now)
+        guard !moving.isEmpty else { return [] }
+        let before = designSnapshot(of: run)
+        let movingIDs = Set(moving.map(\.id))
+        let targetSides = moving.flatMap(\.sideIDs)
+        let singleWord = moving.count == 1 ? pageLabel(moving[0], in: run) : ""
+        let targetTitle = run.documents.first { $0.id == documentID }?.title ?? ""
+        let fromTargetOnly = moving.allSatisfy { page in
+            run.documents.first { $0.id == documentID }?.pages.contains { $0.id == page.id } ?? false
+        }
+        guard let target = run.documents.firstIndex(where: { $0.id == documentID }) else {
+            return refuse("That document is not in the design anymore.", at: now)
+        }
+        var destination = Swift.min(Swift.max(0, slot), run.documents[target].pages.count)
+        // The slot was measured before the block left, so pages of the block
+        // sitting before it no longer count.
+        destination -= run.documents[target].pages[..<destination]
+            .filter { movingIDs.contains($0.id) }.count
+        for document in run.documents.indices {
+            run.documents[document].pages.removeAll { movingIDs.contains($0.id) }
+        }
+        let emptiedTitles = run.documents
+            .filter { $0.pages.isEmpty && $0.id != documentID }
+            .map(\.title)
+        let losingIDs = Set(before.documents.filter { document in
+            document.id != documentID && document.pages.contains { movingIDs.contains($0.id) }
+        }.map(\.id))
+        run.documents.removeAll { $0.pages.isEmpty && $0.id != documentID }
+        guard let landing = run.documents.firstIndex(where: { $0.id == documentID }) else {
+            return refuse("That document is not in the design anymore.", at: now)
+        }
+        run.documents[landing].pages.insert(
+            contentsOf: moving,
+            at: Swift.min(destination, run.documents[landing].pages.count)
+        )
+        if run.documents == before.documents { return [] }
+        for document in run.documents.indices where losingIDs.contains(run.documents[document].id) {
+            run.documents[document].merge = nil
+        }
+        run.activeDocumentID = documentID
+        selectPages(targetSides, in: run)
+        let note = moveNote(MoveNoteContext(
+            moving: moving,
+            landed: run.documents[landing].pages,
+            fromTargetOnly: fromTargetOnly,
+            targetTitle: targetTitle,
+            emptiedTitles: emptiedTitles,
+            singleWord: singleWord
+        ), in: run)
+        return commitArrangement(before, &run, at: index, now: now, word: note)
+    }
+
+    /// The sentence a drag-and-drop move says, naming where the block landed.
+    private func moveNote(_ context: MoveNoteContext, in run: DeskRun) -> String {
+        let moving = context.moving
+        let pages = context.landed
+        let targetTitle = context.targetTitle
+        if moving.count == 1 {
+            guard context.fromTargetOnly else {
+                return "Moved \(context.singleWord) into \(targetTitle)"
+                    + emptiedSuffix(context.emptiedTitles) + "."
+            }
+            let here = pages.firstIndex { $0.id == moving[0].id } ?? 0
+            let next = here + 1
+            return next == pages.count
+                ? "Moved \(context.singleWord) to the end of \(targetTitle)."
+                : "Moved \(context.singleWord) before \(pageLabel(pages[next], in: run)) in \(targetTitle)."
+        }
+        guard context.fromTargetOnly else {
+            return "Moved \(moving.count) pages into \(targetTitle)" + emptiedSuffix(context.emptiedTitles) + "."
+        }
+        let last = moving.last.flatMap { page in pages.firstIndex { $0.id == page.id } } ?? pages.count - 1
+        let next = last + 1
+        return next == pages.count
+            ? "Moved \(moving.count) pages to the end of \(targetTitle)."
+            : "Moved \(moving.count) pages before \(pageLabel(pages[next], in: run)) in \(targetTitle)."
+    }
+
+    /// How a move names the documents it left empty.
+    private func emptiedSuffix(_ titles: [String]) -> String {
+        if titles.count == 1 { return " and removed the empty \(titles[0])" }
+        if titles.count > 1 { return " and removed \(titles.count) empty documents" }
+        return ""
+    }
+
+    /// A block dropped on empty canvas has no document to join, so it starts one
+    /// of its own at the end. The source documents lose only those pages, and an
+    /// emptied source leaves rather than lingering as a nameless seam.
+    mutating func movePagesToNewDocument(_ pageIDs: [UUID], at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        let moving = pagesForDrag(pageIDs, in: run, at: now)
+        guard !moving.isEmpty else { return [] }
+        if run.documents.count == 1, moving.count == run.documents[0].pages.count {
+            return refuse(moving.count == 1
+                ? "That page is already its own document."
+                : "Those pages are already their own document.",
+                .info, at: now)
+        }
+        let before = designSnapshot(of: run)
+        let movingIDs = Set(moving.map(\.id))
+        let targetSides = moving.flatMap(\.sideIDs)
+        let singleWord = moving.count == 1 ? pageLabel(moving[0], in: run) : ""
+        let emptiedTitles = before.documents.filter { document in
+            !document.pages.isEmpty && document.pages.allSatisfy { movingIDs.contains($0.id) }
+        }.map(\.title)
+        let losingIDs = Set(before.documents.filter { document in
+            document.pages.contains { movingIDs.contains($0.id) }
+        }.map(\.id))
+        for document in run.documents.indices {
+            run.documents[document].pages.removeAll { movingIDs.contains($0.id) }
+        }
+        run.documents.removeAll { $0.pages.isEmpty }
+        for document in run.documents.indices where losingIDs.contains(run.documents[document].id) {
+            run.documents[document].merge = nil
+        }
+        var number = run.documents.count + 1
+        while run.documents.contains(where: { $0.title == "Document \(number)" }) {
+            number += 1
+        }
+        let title = "Document \(number)"
+        let fresh = DeskDocument(id: UUID(), title: title, pages: moving)
+        run.documents.append(fresh)
+        run.activeDocumentID = fresh.id
+        selectPages(targetSides, in: run)
+        let what = moving.count == 1 ? singleWord : "\(moving.count) pages"
+        let note = "Started \(title) with \(what)" + emptiedSuffix(emptiedTitles) + "."
+        return commitArrangement(before, &run, at: index, now: now, word: note)
+    }
+
+    /// The pages a drag named, in arrangement order, re-checked against the
+    /// design. A payload that names a page the run no longer holds is refused
+    /// whole: moving the remainder would act on a set the operator never picked
+    /// up.
+    private mutating func pagesForDrag(
+        _ pageIDs: [UUID],
+        in run: DeskRun,
+        at now: Date
+    ) -> [DeskPage] {
+        let wanted = Set(pageIDs)
+        let moving = run.allPages.filter { wanted.contains($0.id) }
+        guard moving.count == wanted.count else {
+            raise("That page is not in the design anymore.", .attention, at: now)
+            return []
+        }
+        return moving
+    }
+
+    /// Puts every page back in the order capture produced. The change it
+    /// replaces goes on the arrangement stack, so reset is as reversible as a
+    /// move or a merge.
+    mutating func resetArrangement(at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let original = run.originalDocuments else {
+            return refuse("This design doesn't carry the sequence capture produced.", .info, at: now)
+        }
+        guard original != run.documents else {
+            return refuse("The design is already in its original sequence.", .info, at: now)
+        }
+        let before = designSnapshot(of: run)
+        run.documents = original
+        // A photo split added sides capture never produced. Back in the captured
+        // sequence they have no page, so they leave with their queues and the
+        // platen they came from is whole and in the output again.
+        let placed = Set(original.flatMap(\.sideIDs))
+        let orphans = run.sides.filter { $0.splitParentSideID != nil && !placed.contains($0.id) }
+        if !orphans.isEmpty {
+            let pruned = run.store.forget(orphans.map(\.id))
+            run.undoDepth = max(0, run.undoDepth - pruned.undo)
+            run.redoDepth = max(0, run.redoDepth - pruned.redo)
+            let gone = Set(orphans.map(\.id))
+            run.sides.removeAll { gone.contains($0.id) }
+            state.selection.subtract(gone)
+            let parents = Set(orphans.compactMap(\.splitParentSideID)).filter(placed.contains)
+            for parent in parents {
+                guard let sideIndex = run.sides.firstIndex(where: { $0.id == parent }),
+                      run.sides[sideIndex].removed else { continue }
+                run.sides[sideIndex].removed = false
+                run.store.register([parent])
+                run.store.seed(presets: run.recorded.filter { $0.deskProfileRunnable }, on: [parent], at: now)
+            }
+        }
+        return commitArrangement(
+            before,
+            &run,
+            at: index,
+            now: now,
+            word: "Returned every page to the sequence capture produced."
+        )
+    }
+
+    /// Takes back the last change to the pages themselves: a move, a grouping, a
+    /// split, a reset, or a page taken out of or put back into the output. The
+    /// queue keeps its own history, and a design undo never touches it.
+    mutating func undoArrangement(at now: Date) -> [DeskEffect] {
+        stepDesign(undo: true, at: now)
+    }
+
+    /// Puts back the design change that undo just withdrew.
+    mutating func redoArrangement(at now: Date) -> [DeskEffect] {
+        stepDesign(undo: false, at: now)
+    }
+
+    /// One edit crosses whole between the stacks, so redo restores exactly what
+    /// undo withdrew. Only undo revives queued work for sides it brought back.
+    private mutating func stepDesign(undo: Bool, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let step = (undo ? state.designSteps : state.designRedoSteps).last, step.runID == run.id else {
+            return refuse("No change to the design to \(undo ? "undo" : "redo").", .info, at: now)
+        }
+        if undo {
+            state.designSteps.removeLast()
+        } else {
+            state.designRedoSteps.removeLast()
+        }
+        let revived = restore(undo ? step.before : step.after, into: &run)
+        if let active = run.activeDocumentID,
+           !run.documents.contains(where: { $0.id == active }) {
+            run.activeDocumentID = run.documents.last?.id
+        }
+        reconcile(&run)
+        trimSelection(toSidesOf: run)
+        if undo {
+            state.designRedoSteps.append(step)
+        } else {
+            state.designSteps.append(step)
+        }
+        let tasks = undo ? startQueuedWork(in: &run, on: revived, at: now) : []
+        state.runs[index] = run
+        let text = "\(undo ? "Undid" : "Redid") \(step.name)."
+        raise(text, .info, at: now)
+        return [.persist(run.id)] + tasks + [.announce(text)]
+    }
+}
+
+// FILE: DeskCore/DeskCore+ArrangementGrouping.swift
+import Foundation
+
+extension Desk {
+    struct MoveNoteContext {
+        let moving: [DeskPage]
+        let landed: [DeskPage]
+        let fromTargetOnly: Bool
+        let targetTitle: String
+        let emptiedTitles: [String]
+        let singleWord: String
+    }
+
+    /// Two kept pages the operator selected become one output page, at the place
+    /// the earlier of them held. Both sides are still there; only the page count
+    /// drops, which is what the export has to report.
+    mutating func composeSelected(at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        if let blocker = composeBlocker(in: run) {
+            return refuse(blocker, at: now)
+        }
+        let picked = orderedSideIDs(in: run).filter { state.selection.contains($0) && run.isKept($0) }
+        let targets = Set(picked.compactMap { run.page(containingSide: $0)?.id })
+        guard let document = run.documents.firstIndex(where: { doc in
+            doc.pages.contains { targets.contains($0.id) }
+        }) else { return [] }
+        let numbers = picked.compactMap { run.side($0)?.pageNumber }
+        let before = designSnapshot(of: run)
+        let grouped = DeskPage(id: UUID(), sideIDs: picked)
+        var pages = run.documents[document].pages
+        let slot = pages.firstIndex { targets.contains($0.id) } ?? 0
+        pages.removeAll { targets.contains($0.id) }
+        pages.insert(grouped, at: slot)
+        run.documents[document].pages = pages
+        return commitArrangement(
+            before, &run, at: index, now: now,
+            word: "Grouped pages \(numbers.first ?? 0) and \(numbers.last ?? 0) into one page."
+        )
+    }
+
+    /// A grouped page comes apart in place, so the two sides keep the position
+    /// the group held.
+    mutating func ungroupPage(_ pageID: UUID, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let page = run.page(pageID) else { return [] }
+        guard page.isComposite else {
+            return refuse("That page holds one side, so there is nothing to split.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        for document in run.documents.indices {
+            guard run.documents[document].pages.contains(where: { $0.id == pageID }) else { continue }
+            run.documents[document].pages = run.documents[document].pages.flatMap {
+                $0.id == pageID ? page.sideIDs.map { DeskPage(sideID: $0) } : [$0]
+            }
+        }
+        let halves = page.sideIDs.compactMap { run.side($0)?.pageNumber }
+            .map { "page \($0)" }
+            .joined(separator: " and ")
+        return commitArrangement(before, &run, at: index, now: now,
+                                 word: "Split the grouped page into \(halves).")
+    }
+
+    /// "Stack": the second document's pages follow the first's, whole,
+    /// so a grouped page stays grouped and nothing re-pairs.
+    mutating func mergeIntoPrevious(_ documentID: UUID, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let ours = run.documents.firstIndex(where: { $0.id == documentID }) else { return [] }
+        guard ours > 0 else {
+            return refuse("There is no earlier document to merge into.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        let moved = run.documents[ours]
+        let keeper = run.documents[ours - 1]
+        let sources = (keeper.merge?.sources ?? [keeper.title])
+            + (moved.merge?.sources ?? [moved.title])
+        run.documents[ours - 1].pages.append(contentsOf: moved.pages)
+        run.documents[ours - 1].merge = DeskMergeRecord(layout: .stacked, sources: sources)
+        run.documents.remove(at: ours)
+        run.activeDocumentID = keeper.id
+        return commitArrangement(before, &run, at: index, now: now,
+                                 word: "Merged \(moved.title) into \(keeper.title).")
+    }
+
+    /// "Side by side": the two documents' kept pages pair off into groups
+    /// for as long as both have pages left. Whatever is unmatched stays an
+    /// ordinary page, and a side neither document keeps still shows at the end so
+    /// the operator can restore it.
+    mutating func mergeSideBySide(_ documentID: UUID, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let ours = run.documents.firstIndex(where: { $0.id == documentID }) else { return [] }
+        guard ours > 0 else {
+            return refuse("There is no earlier document to merge into.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        let keeper = run.documents[ours - 1]
+        let moved = run.documents[ours]
+        let first = keeper.sideIDs.filter { run.isKept($0) }
+        let second = moved.sideIDs.filter { run.isKept($0) }
+        let pairs = Swift.min(first.count, second.count)
+        var pages: [DeskPage] = (0..<pairs).map { slot in
+            DeskPage(id: UUID(), sideIDs: [first[slot], second[slot]])
+        }
+        pages += (pairs..<first.count).map { DeskPage(sideID: first[$0]) }
+        pages += (pairs..<second.count).map { DeskPage(sideID: second[$0]) }
+        pages += (keeper.sideIDs + moved.sideIDs)
+            .filter { !run.isKept($0) && run.side($0) != nil }
+            .map { DeskPage(sideID: $0) }
+        guard pairs > 0 else {
+            return refuse("Neither document has a kept page to pair.", at: now)
+        }
+        run.documents[ours - 1].pages = pages
+        let sources = (keeper.merge?.sources ?? [keeper.title])
+            + (moved.merge?.sources ?? [moved.title])
+        run.documents[ours - 1].merge = DeskMergeRecord(layout: .sideBySide, sources: sources)
+        run.documents.remove(at: ours)
+        run.activeDocumentID = keeper.id
+        let left = first.count - pairs + second.count - pairs
+        let word = "Set \(moved.title) beside \(keeper.title): "
+            + "\(pairs) grouped page\(pairs == 1 ? "" : "s")"
+            + (left > 0 ? ", \(left) left over." : ".")
+        return commitArrangement(before, &run, at: index, now: now, word: word)
+    }
+
+    /// A new document starts at the page the operator pointed at, and the page
+    /// under the cursor crosses whole, so a group is never cut in half.
+    mutating func split(_ documentID: UUID, at sideID: UUID, at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard let ours = run.documents.firstIndex(where: { $0.id == documentID }),
+              let position = run.documents[ours].pages.firstIndex(where: { $0.sideIDs.contains(sideID) }) else {
+            return []
+        }
+        guard position > 0 else {
+            return refuse("That page already starts the document.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        let title = run.documents[ours].title
+        let tail = Array(run.documents[ours].pages[position...])
+        run.documents[ours].pages.removeSubrange(position...)
+        // The whole merged document has been cut in two, so neither half is the
+        // merge those names described.
+        run.documents[ours].merge = nil
+        let partTwo = DeskDocument(id: UUID(), title: "\(title) 2", pages: tail)
+        run.documents.insert(partTwo, at: ours + 1)
+        run.activeDocumentID = partTwo.id
+        return commitArrangement(before, &run, at: index, now: now,
+                                 word: "Split \(title) at page \(run.side(sideID)?.pageNumber ?? 0).")
+    }
+
+    /// A flatbed platen holding several prints becomes one side per print. The platen
+    /// side is taken out of the output and stays in the run, so its raw scan survives and
+    /// one undo brings it back whole; each print names it as its `splitParentSideID`.
+    /// Fewer than two prints is not a split: the side stays whole.
+    mutating func splitFlatbedPhotos(_ sideID: UUID, into children: [DeskSplitChild], at now: Date) -> [DeskEffect] {
+        guard case (var run, let index)? = arrangementTarget(at: now) else { return [] }
+        guard children.count >= 2 else {
+            return refuse("The splitter found one print or none, so the scan stays whole.", .info, at: now)
+        }
+        guard let parentIndex = run.sides.firstIndex(where: { $0.id == sideID }),
+              run.isKept(sideID),
+              run.sides[parentIndex].splitParentSideID == nil,
+              let document = run.documents.firstIndex(where: { $0.pages.contains { $0.sideIDs == [sideID] } }),
+              let slot = run.documents[document].pages.firstIndex(where: { $0.sideIDs == [sideID] }) else {
+            return refuse("That scan can't be split into photos.", at: now)
+        }
+        let before = designSnapshot(of: run)
+        let parent = run.sides[parentIndex]
+        run.sides[parentIndex].removed = true
+        let pruned = run.store.forget([sideID])
+        run.undoDepth = max(0, run.undoDepth - pruned.undo)
+        run.redoDepth = max(0, run.redoDepth - pruned.redo)
+        state.selection.remove(sideID)
+        let made = children.map { child in
+            DeskSide(
+                id: UUID(),
+                pageNumber: parent.pageNumber,
+                documentID: parent.documentID,
+                sourceName: child.sourceName,
+                digest: child.digest,
+                preflightArchetype: parent.preflightArchetype,
+                captureSource: parent.captureSource,
+                sheetIndex: parent.sheetIndex,
+                sheetFace: parent.sheetFace,
+                splitParentSideID: sideID
+            )
+        }
+        run.sides.insert(contentsOf: made, at: parentIndex + 1)
+        run.documents[document].pages.insert(contentsOf: made.map { DeskPage(sideID: $0.id) }, at: slot + 1)
+        let ids = made.map(\.id)
+        run.store.register(ids)
+        let queued = run.store.seed(presets: run.recorded.filter { $0.deskProfileRunnable }, on: ids, at: now)
+        let work = queued.isEmpty ? [] : startQueuedWork(in: &run, on: ids, at: now)
+        reconcile(&run)
+        let word = "Split page \(parent.pageNumber) into \(made.count) photos. The scan is kept."
+        return commitArrangement(before, &run, at: index, now: now, word: word) + work
+    }
+}
+
+// FILE: DeskCore/DeskCore+Dispatch.swift
+import Foundation
+import ParsDesign
+
+// Each route answers the commands it owns and returns nil for every other one,
+// so `send` tries them in turn. Every command is owned by exactly one route.
+extension Desk {
+    mutating func routeSetup(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .navigate(let route): return navigate(to: route, at: now)
+        case .openSettings(let pane):
+            state.settingsPane = pane
+            return [.openSettings]
+        case .discover: return mutate { $0.discovery = .searching }
+        case .discovered(let scanners): return discovered(scanners, at: now)
+        case .discoveryFailed(let message): return discoveryFailed(message, at: now)
+        case .chooseScanner(let id): return chooseScanner(id, at: now)
+        case .chooseInput(let id): return chooseInput(id)
+        // A refused press changes nothing, so it emits nothing.
+        case .chooseScanOutput(let id): return chooseScanOutput(id)
+        default: return nil
+        }
+    }
+
+    mutating func chooseInput(_ id: UUID) -> [DeskEffect] {
+        guard state.openFinalizeSession?.isActive != true else { return [] }
+        // The choice is the next launch's capture shape, so it rides the
+        // catalog to disk rather than living only in this session.
+        return mutate {
+            $0.selectedInputID = id
+            $0.catalog.capturePresetID = id
+        } + [.persistCatalog]
+    }
+
+    mutating func routeSettings(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .chooseOutput(let id): return chooseOutput(id, at: now)
+        case .setQuality(let level): return setQuality(level)
+        // On or off, the press starts a fresh paper episode.
+        case .toggleAutoScan: return mutate { $0.settings.autoScan.toggle() } + [.beginFreshPaperEpisode]
+        case .toggleHardware: return mutate { $0.settings.useHardware.toggle() }
+        case .setHardware(let enabled): return mutate { $0.settings.useHardware = enabled }
+        case .setPrefersFlatbed(let enabled): return mutate { $0.settings.prefersFlatbed = enabled }
+        case .setSampleIntake(let enabled): return setSampleIntake(enabled)
+        case .setDestination(let path): return mutate { $0.settings.destination = path } + libraryAtDestination(path)
+        default: return nil
+        }
+    }
+
+    mutating func routeSegmentSettings(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .setSegmentInstruction(let text): return setSegmentInstruction(text)
+        case .setSegmentKinds(let kinds): return mutate { $0.settings.segmentKinds = kinds }
+        case .setSegmentThresholds(let thresholds): return mutate { $0.settings.segmentThresholds = thresholds }
+        case .restoreLearnedTypeThresholds: return restoreLearnedTypeThresholds()
+        case .setSegmentationPreview(let preview): return mutate { $0.segmentationPreview = preview }
+        case .setHistoryQuery(let query): return mutate { $0.historyQuery = query }
+        case .setDocumentsQuery(let query): return mutate { $0.documentsQuery = query }
+        case .toggleFilterValue, .removeFilterCriterion, .clearFilters, .setFilterMatch, .setGrouping, .setSort,
+             .applySavedFilter, .saveFilter, .updateSavedFilter, .renameSavedFilter, .deleteSavedFilter,
+             .saveView, .applyView, .updateView, .renameView, .deleteView,
+             .replaceFilterCriteria:
+            return filterCommand(command, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeScan(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        // Bind the reducer's output to a local before `paperTakenByScan` reads
+        // `state.scan`: nested, Swift reads the desk as it was before the scan
+        // started and the mark never lands (proved by A/B).
+        case .startScan:
+            state.scannerFaultCleared = true
+            let started = startScan(appendingTo: nil, at: now)
+            return paperTakenByScan(started)
+        case .startScanAppending:
+            state.scannerFaultCleared = true
+            let appended = startScanAppending(at: now)
+            return paperTakenByScan(appended)
+        case .startFileImport(let appendID): return startFileImport(appendingTo: appendID, at: now)
+        case .fileImportExpected(let pages): return fileImportExpected(pages: pages)
+        case .scanPage: return scanPage()
+        case .acceptPage(let page): return acceptPage(page, at: now)
+        case .finishScan: return finishScan(at: now)
+        case .cancelScan: return cancelScan(at: now)
+        case .scanFailed(let message): return scanFailed(message, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeInterruption(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .scanInterrupted(let fault, let rawCode, let message):
+            return scanInterrupted(fault: fault, rawCode: rawCode, message: message, at: now)
+        case .dismissScanFailure: return dismissScanFailure()
+        case .resumeInterruptedScan:
+            let resumed = resumeInterruptedScan(at: now)
+            return paperTakenByScan(resumed)
+        case .finishInterruptedScan: return finishInterruptedScan(at: now)
+        case .requestDiscardInterruptedScan: return requestDiscardInterruptedScan()
+        case .cancelDiscardInterruptedScan: return cancelDiscardInterruptedScan()
+        case .confirmDiscardInterruptedScan: return confirmDiscardInterruptedScan(at: now)
+        case .confirmScannerFaultCleared:
+            state.scannerFaultCleared = true
+            return []
+        default: return nil
+        }
+    }
+
+    mutating func dismissScanFailure() -> [DeskEffect] {
+        if case .failed = state.scan { state.scan = .idle }
+        state.lastScanFaultKind = nil
+        state.lastScanRawCode = nil
+        return []
+    }
+
+    mutating func routeRuns(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .openRun(let id): return openRun(id, at: now)
+        case .rebuildRun(let id): return rebuild(id, at: now)
+        case .showRunReceipt(let id): return showRunReceipt(id, at: now)
+        case .runReceiptLoaded(let id, let receipt): return runReceiptLoaded(id, receipt)
+        case .requestDelete(let id): return requestDelete(id, at: now)
+        case .cancelDelete: return cancelDelete()
+        case .confirmDelete: return confirmDelete(at: now)
+        case .select(let id, let extend): return select(id, extend: extend)
+        default: return nil
+        }
+    }
+
+    mutating func routeDocument(_ command: DeskCommand) -> [DeskEffect]? {
+        switch command {
+        case .openDocument(let runID, let documentID): return openDocument(runID, documentID: documentID)
+        case .closeDocument: return closeDocument()
+        default: return nil
+        }
+    }
+
+    mutating func routeSelection(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .togglePageSelection(let id): return togglePageSelection(id)
+        case .deselectPage(let id): return deselectPage(id)
+        case .selectRange(let target): return selectRange(to: target)
+        case .selectDocument(let id): return selectDocument(id, at: now)
+        case .toggleDocumentSelection(let id): return toggleDocumentSelection(id)
+        case .selectAllKept: return selectAllKept()
+        case .clearSelection: return clearSelection()
+        case .moveSelection(let earlier): return moveSelection(earlier: earlier)
+        default: return nil
+        }
+    }
+
+    mutating func routePages(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .shiftSelection(let earlier): return shiftSelection(earlier: earlier, at: now)
+        case .chooseDocument(let earlier): return chooseDocument(earlier: earlier)
+        case .removePage(let id): return setPage(id, kept: false, at: now)
+        case .restorePage(let id): return setPage(id, kept: true, at: now)
+        case .removePages(let ids): return setPages(ids, kept: false, at: now)
+        case .previewPage(let id): return previewPage(id, at: now)
+        case .previewFailed(let reason): return previewFailed(reason, at: now)
+        case .escapeFromDesign: return escapeFromDesign()
+        default: return nil
+        }
+    }
+
+    mutating func routeView(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        // View flags only: work, selection and undo stacks are left alone.
+        case .toggleActions: return mutate { $0.showActions.toggle() }
+        case .toggleSettingsLog: return mutate { $0.showSettingsLog.toggle() }
+        case .toggleSheetOrder: return mutate { $0.showsSheets.toggle() }
+        case .zoomIn: return mutate { $0.designerZoom = $0.designerZoom.zoomedIn ?? $0.designerZoom }
+        case .zoomOut: return mutate { $0.designerZoom = $0.designerZoom.zoomedOut ?? $0.designerZoom }
+        case .setDesignerZoom(let level): return mutate { $0.designerZoom = level }
+        case .nudgeSide(let id, let earlier): return nudge(id, earlier: earlier, at: now)
+        case .movePage(let pageID, let documentID, let slot):
+            return movePages([pageID], intoDocument: documentID, at: slot, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeArrangement(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .movePageToNewDocument(let pageID): return movePagesToNewDocument([pageID], at: now)
+        case .movePages(let pageIDs, let documentID, let slot):
+            return movePages(pageIDs, intoDocument: documentID, at: slot, at: now)
+        case .movePagesToNewDocument(let pageIDs): return movePagesToNewDocument(pageIDs, at: now)
+        case .composeSelected: return composeSelected(at: now)
+        case .ungroupPage(let id): return ungroupPage(id, at: now)
+        case .mergeIntoPrevious(let documentID): return mergeIntoPrevious(documentID, at: now)
+        case .mergeSideBySide(let documentID): return mergeSideBySide(documentID, at: now)
+        case .splitDocument(let documentID, let sideID): return split(documentID, at: sideID, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeSegmentation(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .applySegmentation(let runID, let engine, let fellBack, let wordsEngine, let wordsFellBack, let groups,
+                                let thresholds):
+            let proposal = SegmentationProposal(
+                runID: runID,
+                engine: engine,
+                fellBack: fellBack,
+                wordsEngine: wordsEngine,
+                wordsFellBack: wordsFellBack,
+                groups: groups,
+                thresholds: thresholds
+            )
+            return applySegmentation(proposal, at: now)
+        case .segmentationFellBack(let reason): return segmentationFellBack(reason, at: now)
+        case .learnDocument(let documentID, let kind, let exampleCount):
+            return learnDocument(documentID: documentID, kind: kind, exampleCount: exampleCount, at: now)
+        case .learnRefused(let reason): return learnRefused(reason, at: now)
+        case .undoArrangement, .redoArrangement:
+            return command == .undoArrangement ? undoArrangement(at: now) : redoArrangement(at: now)
+        case .resetArrangement: return resetArrangement(at: now)
+        case .splitFlatbedPhotos(let sideID, let children): return splitFlatbedPhotos(sideID, into: children, at: now)
+        case .apply(let step, let scope): return apply(step, to: scope, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeSteps(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .applyWithReader(let step, let reader, let scope): return apply(step, to: scope, reader: reader, at: now)
+        case .retryFailedStep(let step, let side): return retryFailed([QueueEntry(sideID: side, step: step)], at: now)
+        case .originTranslationCancelled(let run, let side): return originTranslationCancelled(run, side, at: now)
+        case .retryAllFailedSteps: return retryAllFailed(at: now)
+        case .setDocumentName(let documentID, let nameFormat): return setDocumentName(documentID, nameFormat, at: now)
+        case .setCompression(let compression): return setCompression(compression, at: now)
+        case .setRotation(let degrees): return setRotation(degrees, at: now)
+        case .undo: return undo(at: now)
+        default: return nil
+        }
+    }
+
+    mutating func originTranslationCancelled(_ run: UUID, _ side: UUID, at now: Date) -> [DeskEffect] {
+        guard let index = index(of: run),
+              state.runs[index].store.dismissFailed(QueueEntry(sideID: side, step: .translation), at: now)
+        else { return [] }
+        return [.persist(run), .announce("Translation cancelled for this page.")]
+    }
+
+    mutating func routeFinalize(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .redo: return redo(at: now)
+        case .removeSide(let id), .restoreSide(let id):
+            return setRemoved(id, removed: command == .removeSide(id), at: now)
+        case .unmergeVerso(let id): return unmergeVerso(id, at: now)
+        case .adoptPhotoAsset(let id): return [.adoptPhotoAsset(id)]
+        case .resumeQueuedWork: return resumeQueuedWork(at: now)
+        case .finalizeStart, .finalizeSelection:
+            return startFinalize(command == .finalizeStart ? .all : .selection, at: now)
+        case .finalizePause: return pauseFinalize(at: now)
+        case .finalizeResume: return resumeFinalize(at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeFinalizeExit(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .finalizeLeave: return leaveFinalize(at: now)
+        case .finalizeAbandon: return abandonFinalize(at: now)
+        case .closeDesign(let discardWork): return closeDesign(discardWork: discardWork, at: now)
+        case .writeRun(let runID): return writeRun(runID, at: now)
+        case .discardRun(let runID): return discardRun(runID, at: now)
+        case .openPage(let pageID): return openPage(pageID)
+        case .openRunPage(let runID): return openRunPage(runID, at: now)
+        case .closePage: return mutate { $0.pageScreen = nil }
+        case .finalizeRetry: return retryFinalize(at: now)
+        default: return nil
+        }
+    }
+}
+
+// FILE: DeskCore/DeskCore+DispatchWork.swift
+import Foundation
+import ParsDesign
+
+// The second half of the routes `send` tries in turn; see DeskCore+Dispatch.swift.
+extension Desk {
+    mutating func routeFinalizeWork(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        // The in-flight file stops first, then the queue's running jobs settle.
+        case .finalizeCancelWrite: return [.cancelWrite] + cancelWrite(at: now)
+        case .finalizeSkip: return skipFinalize(at: now)
+        case .finalizeWrite: return writeFinalize(at: now)
+        case .stepProgress(let runID, let sideID, let step, let attempt, let progress):
+            return stepProgress(runID, sideID, step, attempt: attempt, progress: progress)
+        case .stepStarted(let sideID, let step): return startStep(sideID, step, at: now)
+        case .stepCompleted(let sideID, let step): return ocrSettled(step, completeStep(sideID, step, at: now))
+        case .preflightCompleted(let sideID, let plan): return completePreflight(sideID, plan: plan, at: now)
+        case .stepFailed(let sideID, let step, let message):
+            return ocrSettled(step, failStep(sideID, step, message: message, at: now))
+        default: return nil
+        }
+    }
+
+    mutating func stepProgress(
+        _ runID: UUID, _ sideID: UUID, _ step: ProcessingStep, attempt: UUID, progress: DeskProcessingProgress
+    ) -> [DeskEffect] {
+        guard step == .ocr, let index = index(of: runID), state.runs[index].side(sideID) != nil else { return [] }
+        let entry = QueueEntry(sideID: sideID, step: step)
+        if case .datalab(let value) = progress {
+            state.runs[index].store.reportProgress(entry, attempt: attempt, percent: value)
+        } else {
+            state.runs[index].store.reportProgress(entry, attempt: attempt, percent: nil)
+        }
+        return []
+    }
+
+    mutating func routeStepOutcomes(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .stepSkipped(let sideID, let step, let reason):
+            return ocrSettled(step, skipStep(sideID, step, reason: reason, at: now))
+        case .stepCancelled(let sideID, let step, let message):
+            return cancelStep(sideID, step, message: message, at: now)
+        case .beginSegmentBatch(let sides): return beginSegmentBatch(sides, at: now)
+        case .endSegmentBatch(let runID): return endSegmentBatch(runID)
+        case .wrote(let runID, let files, let simulated, let receiptCoin):
+            return finishWriting(runID, files, simulated: simulated, coin: receiptCoin, at: now)
+        case .writeFailed(let runID, let message): return writeFailed(runID, message, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeProfiles(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .createOutputProfile(let name, let format, let presets, let namingPattern, let namingStyle,
+                                  let autoTranslateForeignPages, let autoSynthesizeSteps):
+            return finishProfileMutation(state.catalog.createOutputProfile(
+                name: name,
+                format: format,
+                presets: presets,
+                namingPattern: namingPattern,
+                namingStyle: namingStyle,
+                autoTranslateForeignPages: autoTranslateForeignPages,
+                autoSynthesizeSteps: autoSynthesizeSteps
+            ), at: now)
+        case .updateOutputProfile(let id, let name, let format, let presets, let namingPattern, let namingStyle,
+                                  let autoTranslateForeignPages, let autoSynthesizeSteps):
+            return finishProfileMutation(state.catalog.updateOutputProfile(
+                id,
+                name: name,
+                format: format,
+                presets: presets,
+                naming: DeskCatalog.OutputNaming(pattern: namingPattern, style: namingStyle),
+                autoTranslateForeignPages: autoTranslateForeignPages,
+                autoSynthesizeSteps: autoSynthesizeSteps
+            ), at: now)
+        case .deleteOutputProfile(let id): return finishProfileMutation(state.catalog.deleteOutputProfile(id), at: now)
+        case .duplicateOutputProfile(let id):
+            return finishProfileMutation(state.catalog.duplicateOutputProfile(id), at: now)
+        default: return routeInputProfiles(command, at: now)
+        }
+    }
+
+    mutating func routeInputProfiles(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .createInputProfile(let name, let baseInputID, let resolutionPercent):
+            return finishProfileMutation(state.catalog.createInputProfile(
+                name: name,
+                baseInputID: baseInputID,
+                resolutionPercent: resolutionPercent
+            ), at: now)
+        case .updateInputProfile(let id, let name, let baseInputID, let resolutionPercent):
+            return finishProfileMutation(state.catalog.updateInputProfile(
+                id,
+                name: name,
+                baseInputID: baseInputID,
+                resolutionPercent: resolutionPercent
+            ), at: now)
+        case .deleteInputProfile(let id): return finishProfileMutation(state.catalog.deleteInputProfile(id), at: now)
+        case .duplicateInputProfile(let id):
+            return finishProfileMutation(state.catalog.duplicateInputProfile(id), at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeNotices(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .dismissNotice(let id): return mutate { $0.notices.dismiss(id) }
+        case .dismissAllNotices: return mutate { $0.notices.dismissAllRetained() }
+        case .keepNoticeVisible(let id): return mutate { $0.notices.keepVisible(id) }
+        case .noticeExpired(let id, let deadline):
+            return mutate { $0.notices.expire(id: id, deadline: deadline, at: now) }
+        // The switch is the next launch's default, so the value just taken is written down.
+        case .setConfirmationsStayVisible(let enabled):
+            return setConfirmationsStayVisible(enabled, at: now) + [.persistConfirmationsStayVisible(enabled)]
+        case .setAppearance(let mode):
+            let before = state.settings.appearanceMode
+            let effects = setAppearance(mode, at: now)
+            return state.settings.appearanceMode == before ? effects : effects + [.applyAppearance(mode)]
+        case .libraryReconciled(let library, let sync): return libraryReconciled(library, sync)
+        case .custodyChecked(let report): return custodyChecked(report, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeLibrary(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .selectLibraryDocuments(let ids): return mutate { $0.selectedLibraryDocumentIDs = ids }
+        case .setLibraryDocumentFacts(let documentID, let facts):
+            return mutate { $0.libraryDocumentFacts[documentID] = facts }
+        case .adoptLibraryDocument(let id): return adoptLibraryDocument(id, at: now)
+        case .libraryDocumentAdopted(let documentID, let filename, let facts):
+            return libraryDocumentAdopted(documentID: documentID, filename: filename, facts: facts, at: now)
+        case .libraryDocumentAdoptionRefused(let filename, let reason):
+            return libraryDocumentAdoptionRefused(filename: filename, reason: reason, at: now)
+        case .editLibraryDocument(let id): return editLibraryDocument(id, at: now)
+        case .libraryDocumentReopened(let reopened): return libraryDocumentReopened(reopened, at: now)
+        case .libraryDocumentEditRefused(let filename, let reason):
+            return libraryDocumentEditRefused(filename: filename, reason: reason, at: now)
+        default: return nil
+        }
+    }
+
+    mutating func routeLibraryVersions(_ command: DeskCommand, at now: Date) -> [DeskEffect]? {
+        switch command {
+        case .revertLibraryDocument(let id): return revertLibraryDocument(id, at: now)
+        case .libraryDocumentReverted(let documentID, let filename, let facts):
+            return libraryDocumentReverted(documentID: documentID, filename: filename, facts: facts, at: now)
+        case .libraryDocumentRevertRefused(let filename, let reason):
+            return libraryDocumentRevertRefused(filename: filename, reason: reason, at: now)
+        case .editLibraryDocumentMetadata(let documentID, let fields):
+            return editLibraryDocumentMetadata(documentID, fields: fields, at: now)
+        case .libraryDocumentMetadataEdited(let documentID, let filename, let facts, let warning):
+            return libraryDocumentMetadataEdited(
+                documentID: documentID,
+                filename: filename,
+                facts: facts,
+                warning: warning,
+                at: now
+            )
+        case .libraryDocumentMetadataEditRefused(let filename, let reason):
+            return libraryDocumentMetadataEditRefused(filename: filename, reason: reason, at: now)
+        default: return nil
+        }
+    }
+}
+
+// FILE: DeskCore/DeskCore+Filters.swift
+import Foundation
+
+/* ---------- library filters: reducer ---------- */
+
+extension Desk {
+    /// Every filter command lands here. A change that alters state ends in
+    /// `.persistFilters`; a refused or no-op change emits nothing but its notice.
+    mutating func filterCommand(_ command: DeskCommand, at now: Date) -> [DeskEffect] {
+        if let mutation = viewMutation(command) { return finishViewMutation(mutation, at: now) }
+        let mutation = criteriaMutation(command) ?? savedMutation(command) ?? .unchanged
+        return finishFilterMutation(mutation, at: now)
+    }
+
+    private mutating func criteriaMutation(_ command: DeskCommand) -> DeskFilterLibrary.FilterMutation? {
+        switch command {
+        case .toggleFilterValue(let scope, let field, let value):
+            return state.filters.toggle(scope, field: field, value: value)
+        case .removeFilterCriterion(let scope, let field): return state.filters.remove(scope, field: field)
+        case .clearFilters(let scope): return state.filters.clearAll(scope)
+        case .setFilterMatch(let scope, let match): return state.filters.setMatch(scope, match)
+        case .setGrouping(let scope, let grouping): return state.filters.setGrouping(scope, grouping)
+        case .setSort(let scope, let sort): return state.filters.setSort(scope, sort)
+        case .replaceFilterCriteria(let scope, let criteria): return state.filters.replace(scope, criteria)
+        default: return nil
+        }
+    }
+
+    private mutating func savedMutation(_ command: DeskCommand) -> DeskFilterLibrary.FilterMutation? {
+        switch command {
+        case .applySavedFilter(let scope, let id): return state.filters.apply(id, in: scope)
+        case .saveFilter(let scope, let name): return state.filters.create(name: name, scope: scope)
+        case .updateSavedFilter(let id): return state.filters.update(id)
+        case .renameSavedFilter(let id, let name): return state.filters.rename(id, to: name)
+        case .deleteSavedFilter(let id): return state.filters.delete(id)
+        default: return nil
+        }
+    }
+
+    private mutating func viewMutation(_ command: DeskCommand) -> DeskFilterLibrary.ViewMutation? {
+        switch command {
+        case .saveView(let scope, let name): return state.filters.createView(name: name, scope: scope)
+        case .applyView(let scope, let id): return state.filters.applyView(id, in: scope)
+        case .updateView(let id): return state.filters.updateView(id)
+        case .renameView(let id, let name): return state.filters.renameView(id, to: name)
+        case .deleteView(let id): return state.filters.deleteView(id)
+        default: return nil
+        }
+    }
+
+    mutating func finishViewMutation(_ mutation: DeskFilterLibrary.ViewMutation, at now: Date) -> [DeskEffect] {
+        switch mutation {
+        case .unchanged, .missing: return []
+        case .emptyName: return refuse("Give the view a name.", at: now)
+        case .duplicateName: return refuse("A view with this name exists.", at: now)
+        case .changed: break
+        case .created(let name): raise("Saved view \(name).", .success, at: now)
+        case .saved(let name): raise("Updated \(name).", .success, at: now)
+        case .renamed(let name): raise("Renamed to \(name).", .success, at: now)
+        case .deleted(let name): raise("Deleted \(name).", .info, at: now)
+        }
+        return [.persistFilters]
+    }
+
+    mutating func finishFilterMutation(_ mutation: DeskFilterLibrary.FilterMutation, at now: Date) -> [DeskEffect] {
+        switch mutation {
+        case .unchanged, .missing: return []
+        case .emptyName: return refuse("Give the filter a name.", at: now)
+        case .duplicateName: return refuse("A filter with this name exists.", at: now)
+        case .changed: break
+        case .created(let name): raise("Saved filter \(name).", .success, at: now)
+        case .saved(let name): raise("Updated \(name).", .success, at: now)
+        case .renamed(let name): raise("Renamed to \(name).", .success, at: now)
+        case .deleted(let name): raise("Deleted \(name).", .info, at: now)
+        }
+        return [.persistFilters]
+    }
+}
+
+// FILE: DeskCore/DeskCore+Finalize.swift
+import Foundation
+import ParsDesign
+
+extension Desk {
+    /* ---------- finalize, steps and write ---------- */
+
+    mutating func startFinalize(_ scope: DeskExportScope, at now: Date) -> [DeskEffect] {
+        guard let runID = state.openRunID else { return [] }
+        if state.finalizeSessions[runID]?.isActive == true {
+            state.route = .finalize
+            return []
+        }
+        return startFinalize(runID, scope: scope, at: now)
+    }
+
+    /// Starts the write of a run that is not open. A run already writing is left alone.
+    mutating func writeRun(_ runID: UUID, at now: Date) -> [DeskEffect] {
+        guard state.finalizeSessions[runID]?.isActive != true else { return [] }
+        return startFinalize(runID, scope: .all, at: now)
+    }
+
+    private mutating func startFinalize(_ runID: UUID, scope: DeskExportScope, at now: Date) -> [DeskEffect] {
+        guard let index = index(of: runID) else { return [] }
+        var run = state.runs[index]
+        let wasOpen = state.openRunID == runID
+        // The plan freezes the pages it covers. A scan still delivering pages
+        // would land them after that freeze, so the write waits for capture.
+        guard !state.scan.isScanning else {
+            return refuse("Finish the scan before writing.", at: now)
+        }
+        if scope == .selection, selectedKeptSideIDs(in: run).isEmpty {
+            return refuse("Select a kept page to write only the selection.", at: now)
+        }
+        guard !run.keptSideIDs.isEmpty else {
+            return refuse("Keep at least one page before writing.", at: now)
+        }
+        let plan: ExportPlan
+        do {
+            plan = try exportPlan(for: run, scope: scope)
+        } catch {
+            return refuse("The export plan is not valid: \(error)", at: now)
+        }
+        var session = FinalizeSession(plan: plan, in: run.store, at: now)
+        let tasks = session.startNext(in: &run.store, at: now)
+        var effects: [DeskEffect] = tasks.map { .runStep($0) }
+        state.runs[index] = run
+        state.finalizeSessions[run.id] = session
+        state.finalizeScopes[run.id] = scope
+        state.writeRequestedRunIDs.remove(run.id)
+        state.runOutcomes[run.id] = nil
+        // The run goes to the background so the next scan or import can start.
+        if wasOpen { sendToBackground() }
+        raise("\(run.name) is queued.", .info, at: now)
+        if let write = requestWriteIfReady(session, run: run, at: now) { effects.append(write) }
+        return effects + [.persist(run.id)]
+    }
+
+    /// Puts the open design away and returns to the Library. The run keeps its
+    /// finalize session; only the foreground lets it go.
+    private mutating func sendToBackground() {
+        state.openRunID = nil
+        state.pageScreen = nil
+        state.selection = []
+        state.selectionAnchor = nil
+        state.designSteps = []
+        state.designRedoSteps = []
+        state.route = .library
+    }
+
+    /// The open run with its own live finalize session, for commands the operator aims at it.
+    private func openFinalize() -> (session: FinalizeSession, index: Int)? {
+        guard let runID = state.openRunID, let session = state.finalizeSessions[runID],
+              let index = index(of: runID) else { return nil }
+        return (session: session, index: index)
+    }
+
+    mutating func resumeFinalize(at now: Date) -> [DeskEffect] {
+        guard let open = openFinalize() else { return [] }
+        var session = open.session
+        var run = state.runs[open.index]
+        guard session.resume(in: run.store) else { return [] }
+        let tasks = session.startNext(in: &run.store, at: now)
+        var effects: [DeskEffect] = tasks.map { .runStep($0) }
+        state.runs[open.index] = run
+        state.finalizeSessions[run.id] = session
+        if let write = requestWriteIfReady(session, run: run, at: now) { effects.append(write) }
+        raise("Resumed.", .info, at: now)
+        return effects
+    }
+
+    mutating func retryFinalize(at now: Date) -> [DeskEffect] {
+        guard let open = openFinalize() else { return [] }
+        var session = open.session
+        var run = state.runs[open.index]
+        let retried = session.retryFailed(in: &run.store, at: now)
+        let tasks = session.startNext(in: &run.store, at: now)
+        state.runs[open.index] = run
+        state.finalizeSessions[run.id] = session
+        raise("Retried \(retried.count) failed steps.", .info, at: now)
+        return tasks.map { .runStep($0) } + [.persist(run.id)]
+    }
+
+    /// Cancels an in-flight write and returns the operator to the design. The
+    /// write task and any running finalize steps are stopped, and each stopped
+    /// step settles as failed in the same breath: a job left `.running` with no
+    /// Task behind it is a zombie that pins its side (`isRunning` forever) and
+    /// blocks every later dispatch. Completed work, queued steps and source
+    /// images are untouched.
+    mutating func cancelWrite(at now: Date) -> [DeskEffect] {
+        var effects: [DeskEffect] = []
+        guard let runID = state.openRunID else { return [] }
+        if let session = state.finalizeSessions[runID], let index = index(of: runID) {
+            var run = state.runs[index]
+            // This is the settlement `DeskWriteSession.cancel` relies on ("the
+            // reducer has already settled each step's queue state to failed").
+            var cancelled: [FinalizeTask] = []
+            for sideID in session.plan.sideIDs {
+                guard let queue = run.store.queue(for: sideID) else { continue }
+                for job in queue.jobs where job.state == .running
+                    && run.store.cancel(
+                        QueueEntry(sideID: sideID, step: job.step),
+                        message: "Cancelled - write cancelled",
+                        at: now
+                    ) {
+                    cancelled.append(FinalizeTask(sideID: sideID, step: job.step))
+                }
+            }
+            state.runs[index] = run
+            // The settle mutated the store; without the persist the failed jobs
+            // live only in memory and resurrect on the next launch.
+            if !cancelled.isEmpty {
+                effects += [.cancelSteps(cancelled), .persist(run.id)]
+            }
+            // A sort batch feeding the write is cancelled with it. Release its
+            // ownership here too: the batch Task's own defer never runs if it was
+            // cancelled before it started, which would leave the sides claimed.
+            if cancelled.contains(where: { $0.step == .segment }) {
+                state.segmentationBatchSides[runID] = nil
+            }
+        }
+        state.writeRequestedRunIDs.remove(runID)
+        state.finalizeSessions[runID] = nil
+        state.finalizeScopes[runID] = nil
+        state.route = .designer
+        raise("Write cancelled. The design is ready to edit or write again.", .info, at: now)
+        return effects
+    }
+
+    /// Skips every pending (and failed) step in the finalize queue so the
+    /// desk can proceed to writing with whatever is already done. If the
+    /// queue is paused, skipping also resumes it.
+    mutating func skipFinalize(at now: Date) -> [DeskEffect] {
+        guard let open = openFinalize() else { return [] }
+        var session = open.session
+        var run = state.runs[open.index]
+        let index = open.index
+        let skipped = session.skipPending(in: &run.store, at: now, includingFailed: true)
+        var effects: [DeskEffect] = [.persist(run.id)]
+        advanceAfterSettlement(&session, run: &run, index: index, effects: &effects, at: now)
+        raise("Skipped \(skipped.count) step\(skipped.count == 1 ? "" : "s").", .info, at: now)
+        return effects
+    }
+
+    mutating func writeFinalize(at now: Date) -> [DeskEffect] {
+        guard let open = openFinalize(),
+              let write = requestWriteIfReady(open.session, run: state.runs[open.index], at: now) else { return [] }
+        return [write]
+    }
+
+    /// Once a step settles, either dispatch the write or fill the newly available processing slots.
+    mutating func advanceAfterSettlement(_ session: inout FinalizeSession, run: inout DeskRun,
+                                         index: Int, effects: inout [DeskEffect], at now: Date) {
+        if let write = requestWriteIfReady(session, run: run, at: now) {
+            effects.append(write)
+        } else {
+            for task in session.startNext(in: &run.store, at: now) { effects.append(.runStep(task)) }
+        }
+        state.runs[index] = run
+        state.finalizeSessions[run.id] = session
+    }
+
+    /// A run whose steps are done writes on its own; no button press is needed.
+    private mutating func requestWriteIfReady(_ session: FinalizeSession, run: DeskRun, at now: Date) -> DeskEffect? {
+        guard session.phase == .readyToWrite, !state.writeRequestedRunIDs.contains(run.id) else { return nil }
+        state.writeRequestedRunIDs.insert(run.id)
+        raise("\(run.name) is being written.", .info, at: now)
+        return .write(writeRequest(for: run, plan: session.plan))
+    }
+
+    mutating func finishWriting(
+        _ runID: UUID,
+        _ files: [DeskOutputFile],
+        simulated: Bool,
+        coin receiptCoin: String?,
+        at now: Date
+    ) -> [DeskEffect] {
+        guard var session = state.finalizeSessions[runID], let index = index(of: runID) else { return [] }
+        var run = state.runs[index]
+        let written = files.map { WrittenFile(name: $0.name, pageCount: $0.pageCount) }
+        guard let receipt = session.finishWriting(files: written, at: now) else {
+            let wasWriting = state.writeRequestedRunIDs.remove(runID) != nil
+            let text = "The receipt didn't account for every page. Nothing was marked written."
+            if wasWriting {
+                finalizeFailed(run, reason: text, at: now)
+            } else {
+                raise(text, .attention, at: now)
+            }
+            return []
+        }
+        let coin = receiptCoin ?? run.resolvedOutputCoin(in: state.catalog)
+        let scope = state.finalizeScopes[runID] ?? .all
+        let planned = Set(session.plan.sideIDs)
+        let removedLeftOut = run.sides.filter { $0.removed || $0.blank }.count
+        let keptLeftOut = scope == .selection
+            ? run.keptSideIDs.filter { !planned.contains($0) }.count
+            : 0
+        run.output = DeskOutput(
+            files: files,
+            pageCount: receipt.exportedPageCount,
+            sideCount: receipt.exportedSideCount,
+            coin: coin,
+            finishedAt: receipt.completedAt,
+            simulated: simulated,
+            exportScope: scope,
+            removedLeftOut: removedLeftOut,
+            keptLeftOut: keptLeftOut
+        )
+        run.state = .exported
+        state.runs[index] = run
+        closeDesign(of: runID)
+        let noun = files.count == 1 ? "file" : "files"
+        raise("\(run.name) was written: \(files.count) \(noun).", .success, at: now)
+        // The Library re-reads the folder so the new row is attributed at once;
+        // only the files this run wrote are indexed.
+        return [
+            .persist(run.id),
+            .announce("Wrote \(files.count) \(noun)."),
+            .refreshLibrary,
+            .indexLibraryDocuments(files.compactMap(\.path))
+        ]
+    }
+
+    /// A written receipt ends this run's finalize. A design still open on this
+    /// run is put away, and the operator is returned to the Library when the
+    /// route was one that needs an open run, so "No run open" is never shown.
+    private mutating func closeDesign(of runID: DeskRun.ID) {
+        state.runOutcomes[runID] = .success(runID: runID)
+        state.finalizeSessions[runID] = nil
+        state.finalizeScopes[runID] = nil
+        state.writeRequestedRunIDs.remove(runID)
+        guard state.openRunID == runID else { return }
+        state.openRunID = nil
+        state.pageScreen = nil
+        state.selection = []
+        state.selectionAnchor = nil
+        state.designSteps = []
+        state.designRedoSteps = []
+        if state.route == .designer || state.route == .finalize {
+            state.route = .library
+        }
+    }
+
+    private func writeRequest(for run: DeskRun, plan: ExportPlan) -> DeskWriteRequest {
+        // Ready promised "Scan NNN" as the file name; the run carries that name.
+        DeskWriteRequest(
+            runID: run.id,
+            plan: plan,
+            outputName: run.name,
+            coin: run.resolvedOutputCoin(in: state.catalog)
+        )
+    }
+
+    /// A page is the unit that is written, so the plan is built from pages, not
+    /// from sides. A grouped page whose sides are all gone drops; one with a
+    /// removed half stays a page of the sides that remain.
+    private func exportPlan(for run: DeskRun) throws -> ExportPlan {
+        let merged = Self.mergedVersos(in: run)
+        let groups = run.documents.compactMap { document -> ExportGroup? in
+            let pages = document.pages.compactMap { page -> ExportPage? in
+                let kept = page.sideIDs.filter { run.isKept($0) && !merged.versos.contains($0) }
+                return Self.exportPage(page.id, kept: kept, merged: merged.byRecto)
+            }
+            return pages.isEmpty ? nil : ExportGroup(id: document.id, title: document.title, pages: pages)
+        }
+        return try ExportPlan(groups: groups)
+    }
+
+    /// A selection is one file, so it is one group. Pages stay in arrangement
+    /// order and a grouped page stays one page carrying the selected sides it
+    /// holds, which is what makes a two-side group count as one page.
+    private func exportPlan(for run: DeskRun, scope: DeskExportScope) throws -> ExportPlan {
+        switch scope {
+        case .all:
+            return try exportPlan(for: run)
+        case .selection:
+            let merged = Self.mergedVersos(in: run)
+            let pages = run.allPages.compactMap { page -> ExportPage? in
+                let kept = page.sideIDs.filter {
+                    state.selection.contains($0) && run.isKept($0) && !merged.versos.contains($0)
+                }
+                return Self.exportPage(page.id, kept: kept, merged: merged.byRecto)
+            }
+            let group = ExportGroup(
+                id: run.activeDocumentID ?? run.id,
+                title: "Selected pages",
+                pages: pages
+            )
+            return try ExportPlan(groups: [group])
+        }
+    }
+
+    mutating func pauseFinalize(at now: Date) -> [DeskEffect] {
+        guard let open = openFinalize() else { return [] }
+        var session = open.session
+        guard session.pause(at: now) else { return [] }
+        state.finalizeSessions[state.runs[open.index].id] = session
+        return refuse("Paused. One running step may finish; nothing new starts.", .info, at: now)
+    }
+
+    mutating func leaveFinalize(at now: Date) -> [DeskEffect] {
+        // The session stays live. Leaving the finalize screen only changes the
+        // route; the queue keeps its phase, so the "runs in the background"
+        // promise stays true and the queue can be re-entered.
+        guard let session = openFinalize()?.session, session.isActive else { return [] }
+        guard session.phase == .waiting || session.phase == .paused || session.phase == .failed else { return [] }
+        state.route = .designer
+        switch session.phase {
+        case .waiting:
+            return refuse("Back in design. The finalize queue keeps running in the background.", .info, at: now)
+        case .paused:
+            return refuse("Back in design. The finalize queue stays paused where it was.", .info, at: now)
+        default:
+            return refuse("Back in design. The finalize queue needs attention before it can write.", at: now)
+        }
+    }
+
+    mutating func abandonFinalize(at now: Date) -> [DeskEffect] {
+        guard let runID = state.openRunID, let session = state.finalizeSessions[runID],
+              session.isActive else { return [] }
+        guard !state.writeRequestedRunIDs.contains(runID) else {
+            return refuse("The file is being written. Wait for it to finish.", at: now)
+        }
+        state.finalizeSessions[runID] = nil
+        state.finalizeScopes[runID] = nil
+        state.route = .designer
+        return refuse("Stopped the writing queue. Nothing was written; the design stays as it is.", .info, at: now)
+    }
+
+    mutating func writeFailed(_ runID: UUID, _ message: String, at now: Date) -> [DeskEffect] {
+        let wasWriting = state.writeRequestedRunIDs.remove(runID) != nil
+        guard wasWriting, let run = state.run(runID) else {
+            raise("The output couldn't be written: \(message)", .attention, at: now)
+            return []
+        }
+        finalizeFailed(run, reason: message, at: now)
+        return []
+    }
+
+    /// A failed write of one run is that run's problem alone; it waits until dismissed.
+    private mutating func finalizeFailed(_ run: DeskRun, reason: String, at now: Date) {
+        let notice = DeskNotice.problem("\(run.name) could not be written. \(reason)", at: now)
+        state.notices.raise(notice)
+        state.runOutcomes[run.id] = .failure(eventID: notice.id)
+    }
+}
+
+// FILE: DeskCore/DeskCore+LibraryDocuments.swift
+import Foundation
+import ParsDesign
+
+extension Desk {
+    /* ---------- re-opening an archived document ---------- */
+
+    /// Hands one Library document to the surface that reads the file: the verification and the
+    /// extraction run behind the processing port, and neither happens here because DeskCore
+    /// cannot open a PDF (ADR-0011). With no writable profile chosen the design reopens under
+    /// Preflight, as every run does, so an empty Profiles list never blocks the edit.
+    mutating func editLibraryDocument(_ id: UUID, at now: Date) -> [DeskEffect] {
+        guard !state.finalizeSessions.values.contains(where: \.isActive) else {
+            return refuse("Finish writing before opening another design.", at: now)
+        }
+        guard let file = state.library.files.first(where: { $0.id == id }) else {
+            return refuse("That document isn't in the Library.", at: now)
+        }
+        return [.editLibraryDocument(file.id, path: file.path, filename: file.filename)]
+    }
+
+    /// Builds the design a verified document re-opens into: one side per PDF page, one document,
+    /// in the order the file holds its pages. No pairing is inferred from the count, because a
+    /// finished page is one flattened image and nothing in the file says it was ever two.
+    ///
+    /// The file's own path rides on the run as the output it is replacing, which is what routes
+    /// the next export through the writer's atomic swap and its prior version rather than
+    /// stepping aside to a second name. The document's identity is left entirely alone: the file
+    /// already carries one, the writer reads it off the disk it is replacing, and when the
+    /// operator has renamed or moved that file the writer recognises it again by the per-page
+    /// record these sides were extracted from (`DeskWriter.identity`, C-d).
+    ///
+    /// Nothing is queued. The steps that read a page have already read this document once and
+    /// written their answers into it, and re-running them unasked would spend the operator's
+    /// models on a design they only meant to look at. Rebuild queue offers them again.
+    mutating func libraryDocumentReopened(
+        _ reopened: DeskReopenedDocument,
+        at now: Date
+    ) -> [DeskEffect] {
+        guard !state.finalizeSessions.values.contains(where: \.isActive) else {
+            return refuse("Finish writing before opening another design.", at: now)
+        }
+        guard let output = state.selectedOutputProfile, !reopened.sides.isEmpty else {
+            return refuse("No output profile can be written.", at: now)
+        }
+        let run = reopenedRun(reopened, output: output, at: now)
+        let sideIDs = run.sides.map(\.id)
+        state.runs.insert(run, at: 0)
+        enterDesigner(for: run.id)
+        state.deletePrompt = nil
+        state.showActions = false
+        state.selection = sideIDs.first.map { [$0] } ?? []
+        state.selectionAnchor = sideIDs.first
+        return say(
+            "Opened \(reopened.filename) in Design. \(reopened.provenance)",
+            .success,
+            at: now,
+            then: [.persist(run.id)]
+        )
+    }
+
+    /// The design a re-opened document becomes: one document over its sides, already written.
+    private func reopenedRun(
+        _ reopened: DeskReopenedDocument,
+        output: DeskOutputProfile,
+        at now: Date
+    ) -> DeskRun {
+        let documentID = UUID()
+        let sides = reopened.sides.map { side in
+            DeskSide(
+                id: UUID(),
+                pageNumber: side.pageNumber,
+                documentID: documentID,
+                sourceName: side.sourceName,
+                digest: side.digest
+            )
+        }
+        var store = ProcessingStore()
+        store.register(sides.map(\.id))
+        let name = URL(fileURLWithPath: reopened.filename).deletingPathExtension().lastPathComponent
+        let documentTitle = name.isEmpty ? "Document 1" : name
+        let initialDocument = DeskDocument(
+            id: documentID,
+            title: documentTitle,
+            pages: sides.map { DeskPage(sideID: $0.id) }
+        )
+        let written = DeskOutput(
+            files: [DeskOutputFile(name: reopened.filename, pageCount: sides.count, path: reopened.path)],
+            pageCount: sides.count,
+            sideCount: sides.count,
+            coin: output.coin,
+            finishedAt: now,
+            simulated: false
+        )
+        // No scanner named a side of a re-open: the file did, so scannerName stays empty.
+        return DeskRun(
+            id: reopened.runID,
+            name: documentTitle,
+            createdAt: now,
+            scannerName: "",
+            inputProfileID: state.catalog.captureProfile?.id ?? UUID(),
+            outputProfileID: output.id,
+            state: .edited,
+            store: store,
+            sides: sides,
+            documents: [initialDocument],
+            activeDocumentID: documentID,
+            recorded: [],
+            originalDocuments: [initialDocument],
+            output: written,
+            outputProfileName: output.name,
+            outputCoin: output.coin,
+            outputProfileSnapshot: output
+        )
+    }
+
+    /// The refusal the verification answered with, raised as the problem that waits. Nothing was
+    /// written and no design was opened, so the only change on screen is this sentence.
+    mutating func libraryDocumentEditRefused(
+        filename: String,
+        reason: String,
+        at now: Date
+    ) -> [DeskEffect] {
+        say("Couldn't edit \(filename). \(reason)", .attention, at: now)
+    }
+
+    /* ---------- reverting a document ---------- */
+
+    /// Hands one Library document to the route that puts back the version its newest record
+    /// names. The file work happens on the surface side because DeskCore cannot open a PDF
+    /// (ADR-0011); what is decided here is only whether the desk may ask at all. Whether the
+    /// document has a recorded change to undo is the file's answer, not the model's, so the
+    /// route gives that one.
+    mutating func revertLibraryDocument(_ id: UUID, at now: Date) -> [DeskEffect] {
+        guard !state.finalizeSessions.values.contains(where: \.isActive) else {
+            return refuse("Finish writing before reverting a document.", at: now)
+        }
+        guard let file = state.library.files.first(where: { $0.id == id }) else {
+            return refuse("That document isn't in the Library.", at: now)
+        }
+        return [.revertLibraryDocument(file.id, path: file.path, filename: file.filename)]
+    }
+
+    /// The document as the route put it back. The facts replace the cached read, so the
+    /// detail shows the longer record, and the folder is re-read so the row's own counts
+    /// catch up with the bytes.
+    mutating func libraryDocumentReverted(
+        documentID: UUID,
+        filename: String,
+        facts: DeskLibraryDocumentFacts,
+        at now: Date
+    ) -> [DeskEffect] {
+        state.libraryDocumentFacts[documentID] = facts
+        return say("Reverted \(filename) to the version its record names.", .success, at: now, then: [.refreshLibrary])
+    }
+
+    /// The sentence that says what it would have taken. Nothing on disk changed, so the
+    /// record of the edit survives a refusal as well as a revert.
+    mutating func libraryDocumentRevertRefused(
+        filename: String,
+        reason: String,
+        at now: Date
+    ) -> [DeskEffect] {
+        say("Couldn't revert \(filename). \(reason)", .attention, at: now)
+    }
+
+    /* ---------- editing one document's metadata ---------- */
+
+    /// Hands one Library document's changed fields to the route that writes them into the file.
+    /// Only what differs from the values the file was last read carrying is sent, so a save that
+    /// changed nothing rewrites nothing (NFR-9), and the comparison is against the facts read off
+    /// that file rather than against a run's metadata or a profile's guess (Q-27). Two fields are
+    /// not plain information entries: Tags merge with what the file carries, so an empty field
+    /// means "keep them", and a language is chosen from the readout's fixed list because a file's
+    /// own language statement is not read back here and a typed name could put a language into an
+    /// archived document that nothing could afterwards check.
+    mutating func editLibraryDocumentMetadata(
+        _ id: UUID,
+        fields: [String: String],
+        at now: Date
+    ) -> [DeskEffect] {
+        guard !state.finalizeSessions.values.contains(where: \.isActive) else {
+            return refuse("Finish writing before editing a document's metadata.", at: now)
+        }
+        guard let file = state.library.files.first(where: { $0.id == id }) else {
+            return refuse("That document isn't in the Library.", at: now)
+        }
+        guard let facts = state.libraryDocumentFacts[id] else {
+            return refuse("The file is still being read. Try again once its details are on screen.", at: now)
+        }
+        var changed: [String: String] = [:]
+        var languages: [String] = []
+        for key in DeskLibraryDocumentDetailReadout.editableMetadataKeys {
+            guard let typed = fields[key] else { continue }
+            let value = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key == "Language" {
+                // Only a code the readout offers reaches the file, and this is the boundary where
+                // that is enforced: a mistyped language would become the file's own statement about
+                // itself, and the file is the evidence afterwards.
+                if DeskLibraryDocumentDetailReadout.metadataLanguageChoices
+                    .contains(where: { $0.code == value }) {
+                    languages = [value]
+                }
+                continue
+            }
+            if key == "Keywords", value.isEmpty { continue }
+            let carried = facts.metadata.first { $0.label == key }?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if value != carried { changed[key] = value }
+        }
+        guard !changed.isEmpty || !languages.isEmpty else {
+            raise("Nothing changed, so \(file.filename) was left as it is.", .success, at: now)
+            return []
+        }
+        return [.editLibraryDocumentMetadata(
+            file.id,
+            path: file.path,
+            filename: file.filename,
+            fields: changed,
+            languages: languages
+        )]
+    }
+
+    /// The file as the route rewrote it. The facts replace the cached read, so the detail shows the
+    /// values that are in the file now, and the folder is re-read so the row's line catches up with
+    /// the bytes. A field the file could not carry is named in the sentence rather than
+    /// left out of it, and what the writer complained about is quoted, because a metadata step that
+    /// quietly read nothing is indistinguishable from one that had nothing to read.
+    mutating func libraryDocumentMetadataEdited(
+        documentID: UUID,
+        filename: String,
+        facts: DeskLibraryDocumentFacts,
+        warning: String,
+        at now: Date
+    ) -> [DeskEffect] {
+        state.libraryDocumentFacts[documentID] = facts
+        var text = "Updated \(filename)'s metadata."
+        if !facts.unwrittenMetadataFields.isEmpty {
+            text += " Didn't land: \(facts.unwrittenMetadataFields.joined(separator: ", "))."
+        }
+        if !warning.isEmpty {
+            text += " The writer said: \(warning)"
+        }
+        let family: DeskNotice.Kind =
+            facts.unwrittenMetadataFields.isEmpty && warning.isEmpty ? .success : .attention
+        raise(text, family, at: now)
+        return [.announce(text), .refreshLibrary]
+    }
+
+    /// The sentence that says what the file would not take. Nothing on disk changed and no facts
+    /// were replaced, so the detail goes on showing the values the file still carries.
+    mutating func libraryDocumentMetadataEditRefused(
+        filename: String,
+        reason: String,
+        at now: Date
+    ) -> [DeskEffect] {
+        let text = "Couldn't write \(filename)'s metadata. \(reason)"
+        raise(text, .attention, at: now)
+        return [.announce(text)]
+    }
+}
+
+// FILE: DeskCore/DeskCore+MergedVersos.swift
+import Foundation
+import ParsDesign
+
+extension Desk {
+    /// A merged back is written only through its front: it leaves the plan as a
+    /// page of its own and is named on the front's page, so it is never drawn and
+    /// the page count is one per print. A front that was removed frees its back.
+    static func mergedVersos(in run: DeskRun) -> (versos: Set<UUID>, byRecto: [UUID: UUID]) {
+        var byRecto: [UUID: UUID] = [:]
+        for side in run.sides where run.isKept(side.id) {
+            if let verso = side.mergedVersoSideID, run.side(verso) != nil {
+                byRecto[side.id] = verso
+            }
+        }
+        return (Set(byRecto.values), byRecto)
+    }
+
+    static func exportPage(_ id: UUID, kept: [UUID], merged: [UUID: UUID]) -> ExportPage? {
+        guard !kept.isEmpty else { return nil }
+        let verso = kept.count == 1 ? merged[kept[0]] : nil
+        return ExportPage(id: id, sideIDs: kept, mergedVersoSideID: verso)
+    }
+
+    /// Keeps a merged back as its own page again. The change is a design edit, so
+    /// Command Z puts the merge back exactly as it was.
+    mutating func unmergeVerso(_ rectoID: UUID, at now: Date) -> [DeskEffect] {
+        guard let index = index(ofSide: rectoID) else { return [] }
+        var run = state.runs[index]
+        guard let sideIndex = run.sides.firstIndex(where: { $0.id == rectoID }),
+              run.sides[sideIndex].mergedVersoSideID != nil else { return [] }
+        let before = designSnapshot(of: run)
+        run.sides[sideIndex].mergedVersoSideID = nil
+        return recordDesignEdit(
+            before, run, at: index, now: now,
+            notice: KeepNotice(
+                text: "The back of \(sideLabel(rectoID, in: run)) is a separate page again.",
+                kind: .info
+            )
+        )
+    }
+}
+
+// FILE: DeskCore/DeskCorpus.swift
+import Foundation
+/// One side as the corpus records it: the identity, page number, blank flag,
+/// digest, source name, and - when the export can resolve it - the page's text
+/// from the Library Index. The corpus export writes one of these per
+/// side in run order, so a later reader can reconstruct the input set.
+public struct DeskCorpusSide: Codable, Sendable, Equatable {
+    public let sideID: UUID
+    public let pageNumber: Int
+    public let blank: Bool
+    public let digest: String
+    public let sourceName: String
+    /// What the Index holds as this page's text, nil when no Index row carries it.
+    /// Optional so a pars-corpus/1 line still decodes.
+    public let text: String?
+
+    public init(sideID: UUID, pageNumber: Int, blank: Bool, digest: String, sourceName: String,
+                text: String? = nil) {
+        self.sideID = sideID
+        self.pageNumber = pageNumber
+        self.blank = blank
+        self.digest = digest
+        self.sourceName = sourceName
+        self.text = text
+    }
+}
+
+/// One segment as the engine proposed it, before any operator edit. The kind
+/// is the routing key the engine matched (e.g. "invoice"); nil when the engine
+/// could not classify.
+public struct DeskCorpusSegment: Codable, Sendable, Equatable {
+    public let name: String
+    public let kind: String?
+    public let sideIDs: [UUID]
+    public let confidence: Double
+
+    public init(name: String, kind: String?, sideIDs: [UUID], confidence: Double) {
+        self.name = name
+        self.kind = kind
+        self.sideIDs = sideIDs
+        self.confidence = confidence
+    }
+}
+
+/// One document as the operator left it after any edits. The kind is the
+/// routing key recorded by learnDocument; nil when the document was not
+/// marked as an example.
+public struct DeskCorpusDocument: Codable, Sendable, Equatable {
+    public let title: String
+    public let kind: String?
+    public let sideIDs: [UUID]
+
+    public init(title: String, kind: String?, sideIDs: [UUID]) {
+        self.title = title
+        self.kind = kind
+        self.sideIDs = sideIDs
+    }
+}
+
+/// The proposal the engine returned when it last ran on a run, stored so the
+/// corpus export can report what was proposed before any operator edit.
+public struct DeskCorpusProposal: Codable, Sendable, Equatable {
+    public let appliedAt: Date
+    public let engine: String
+    public let fellBack: String
+    /// Whose reading of the pages the sort rested on, so a scoring pass can tell a
+    /// proposal made on the chosen engine's words from one made on a stand-in's.
+    public let wordsEngine: String?
+    public let wordsFellBack: String
+    public let segments: [DeskCorpusSegment]
+    /// The thresholds the segmenter used when it scored this proposal. Nil for
+    /// a proposal recorded before the operator could adjust them (ADR 0017).
+    /// The corpus schema is pars-corpus/2; additive fields keep readers working.
+    public let thresholds: DeskSegmentationThresholds?
+
+    public init(
+        appliedAt: Date, engine: String, fellBack: String, wordsEngine: String? = nil,
+        wordsFellBack: String = "", segments: [DeskCorpusSegment], thresholds: DeskSegmentationThresholds? = nil
+    ) {
+        self.appliedAt = appliedAt
+        self.engine = engine
+        self.fellBack = fellBack
+        self.wordsEngine = wordsEngine
+        self.wordsFellBack = wordsFellBack
+        self.segments = segments
+        self.thresholds = thresholds
+    }
+}
+
+/// How the proposal and the final documents agree. The two counts can differ
+/// when the operator split one proposal segment into two finals, or merged
+/// two proposal segments into one final.
+public struct DeskCorpusAgreement: Codable, Sendable, Equatable {
+    /// How many segments the engine proposed.
+    public let proposedSegments: Int
+    /// How many documents the operator left in the design.
+    public let finalDocuments: Int
+    /// How many proposal segments have a final document with the same sideID
+    /// set (order-insensitive). A proposal segment whose sideIDs match a final
+    /// document's sideIDs exactly counts here.
+    public let segmentsKeptExactly: Int
+    /// How many final documents have a proposal segment with the same sideID
+    /// set (order-insensitive). A final document whose sideIDs match a proposal
+    /// segment's sideIDs exactly counts here.
+    public let finalDocumentsUntouched: Int
+
+    public init(
+        proposedSegments: Int,
+        finalDocuments: Int,
+        segmentsKeptExactly: Int,
+        finalDocumentsUntouched: Int
+    ) {
+        self.proposedSegments = proposedSegments
+        self.finalDocuments = finalDocuments
+        self.segmentsKeptExactly = segmentsKeptExactly
+        self.finalDocumentsUntouched = finalDocumentsUntouched
+    }
+}
+
+/// One run as the corpus export records it: the sides, the original capture
+/// grouping, the proposal the engine returned, the final documents the
+/// operator left, and the agreement between proposal and final.
+public struct DeskCorpusRecord: Codable, Sendable, Equatable {
+    /// pars-corpus/2 adds the optional side text the export carries from the
+    /// Library Index; a pars-corpus/1 line decodes with `text` nil.
+    public static let schema = "pars-corpus/2"
+
+    public let schema: String
+    public let runID: UUID
+    public let runName: String
+    public let capturedAt: Date
+    public let scannerName: String
+    /// The sides in run order.
+    public let sides: [DeskCorpusSide]
+    /// The original capture grouping: one array of sideIDs per document as
+    /// captured. When the run carries no originalDocuments, this is one group
+    /// of all side IDs in run order.
+    public let capture: [[UUID]]
+    /// The proposal the engine returned, or nil when segmentation has not run.
+    public let proposal: DeskCorpusProposal?
+    /// The final documents as the operator left them.
+    public let final: [DeskCorpusDocument]
+    /// How the proposal and the final documents agree.
+    public let agreement: DeskCorpusAgreement
+
+    public init(
+        schema: String,
+        runID: UUID,
+        runName: String,
+        capturedAt: Date,
+        scannerName: String,
+        sides: [DeskCorpusSide],
+        capture: [[UUID]],
+        proposal: DeskCorpusProposal?,
+        final: [DeskCorpusDocument],
+        agreement: DeskCorpusAgreement
+    ) {
+        self.schema = schema
+        self.runID = runID
+        self.runName = runName
+        self.capturedAt = capturedAt
+        self.scannerName = scannerName
+        self.sides = sides
+        self.capture = capture
+        self.proposal = proposal
+        self.final = final
+        self.agreement = agreement
+    }
+
+    /// Builds a corpus record from a run. The mapping is pure and deterministic:
+    /// the same run always produces the same record. `pageText`, keyed by
+    /// (runID, sideID), supplies the side's text when the Library Index holds it
+    /// nil leaves every side's text nil, as pars-corpus/1 recorded.
+    public init(from run: DeskRun, pageText: ((UUID, UUID) -> String?)? = nil) {
+        self.schema = Self.schema
+        self.runID = run.id
+        self.runName = run.name
+        self.capturedAt = run.createdAt
+        self.scannerName = run.scannerName
+        self.sides = run.sides.map {
+            DeskCorpusSide(sideID: $0.id, pageNumber: $0.pageNumber, blank: $0.blank, digest: $0.digest,
+                           sourceName: $0.sourceName, text: pageText?(run.id, $0.id))
+        }
+        // Without originalDocuments the capture is one group of every side in run order.
+        self.capture = run.originalDocuments?.map(\.sideIDs) ?? [run.sides.map(\.id)]
+        self.proposal = run.segmentation.map { seg in
+            DeskCorpusProposal(
+                appliedAt: seg.appliedAt, engine: seg.engine, fellBack: seg.fellBack,
+                wordsEngine: seg.wordsEngine, wordsFellBack: seg.wordsFellBack,
+                segments: seg.groups.map {
+                    DeskCorpusSegment(name: $0.name, kind: $0.kind, sideIDs: $0.sideIDs, confidence: $0.confidence)
+                },
+                thresholds: seg.thresholds)
+        }
+        self.final = run.documents.map { DeskCorpusDocument(title: $0.title, kind: $0.kind, sideIDs: $0.sideIDs) }
+        self.agreement = Self.computeAgreement(proposal: self.proposal, final: self.final)
+    }
+
+    /// Computes the agreement between a proposal and a set of final documents.
+    /// Two sets are "equal" when they contain the same sideIDs, regardless of
+    /// order. segmentsKeptExactly counts proposal segments whose sideID set
+    /// equals some final document's sideID set. finalDocumentsUntouched counts
+    /// final documents whose sideID set equals some proposal segment's sideID
+    /// set. The two counts can differ when the operator split one proposal
+    /// segment into two finals, or merged two proposal segments into one final.
+    private static func computeAgreement(
+        proposal: DeskCorpusProposal?,
+        final: [DeskCorpusDocument]
+    ) -> DeskCorpusAgreement {
+        // No proposal: nothing to match against, so every proposal-derived count is zero.
+        let proposalSets = proposal?.segments.map { Set($0.sideIDs) } ?? []
+        let finalSets = final.map { Set($0.sideIDs) }
+        return DeskCorpusAgreement(
+            proposedSegments: proposalSets.count,
+            finalDocuments: final.count,
+            segmentsKeptExactly: proposalSets.filter(finalSets.contains).count,
+            finalDocumentsUntouched: finalSets.filter(proposalSets.contains).count
+        )
+    }
+}
+
+// FILE: DeskCore/DeskDomain+RunParts.swift
+import Foundation
+
+extension DeskRun {
+}
+
+// FILE: DeskCore/DeskProcessingProgress.swift
+import Foundation
+
+public enum DeskProcessingProgress: Sendable, Equatable {
+    case datalab(percent: Int)
+    case ended
+}
+
+extension DeskProcessing {
+    public func process(_ request: DeskProcessingRequest,
+                        onSlotAcquired: (@Sendable () -> Void)?,
+                        onProgress: (@Sendable (DeskProcessingProgress) -> Void)?) async throws -> DeskProcessedPage {
+        try await process(request, onSlotAcquired: onSlotAcquired)
+    }
+}
+
+
+// TASK: Refactor the code above. Rewrite the first function in this listing with clearer names and add doc comments.

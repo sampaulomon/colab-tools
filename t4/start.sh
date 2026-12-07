@@ -18,11 +18,16 @@ m = subprocess.Popen("hf download $MODEL_REPO --include '$MODEL_PATTERN' --local
 b = subprocess.Popen("hf download $HF_REPO --local-dir /content/bin > /content/bin.log 2>&1 && cd /content/bin && tar -xzf $ARCHIVE", shell=True)
 if b.wait() != 0: print("BIN_FETCH_FAILED (archive not on HF yet?)"); print(sh("tail -3 /content/bin.log").stdout); raise SystemExit(1)
 if m.wait() != 0: print("MODEL_FETCH_FAILED"); print(sh("tail -3 /content/dl.log").stdout); raise SystemExit(1)
-gguf = sh("find /content/models -name '*.gguf' | head -1").stdout.strip()
+if "$MODEL_DRAFT":
+    if sh("hf download $MODEL_REPO --include '$MODEL_DRAFT' --local-dir /content/models > /content/dl-draft.log 2>&1").returncode != 0: print("DRAFT_FETCH_FAILED"); print(sh("tail -3 /content/dl-draft.log").stdout); raise SystemExit(1)
+gguf = sh("find /content/models -name '$MODEL_PATTERN' -name '*.gguf' | head -1").stdout.strip()
+draft = sh("find /content/models -name '$MODEL_DRAFT' | head -1").stdout.strip() if "$MODEL_DRAFT" else ""
 env = dict(os.environ, LD_LIBRARY_PATH="/content/bin:" + os.environ.get("LD_LIBRARY_PATH",""))
-subprocess.Popen(["/content/bin/llama-server","-m",gguf,"--host","127.0.0.1","--port","$REMOTE_PORT",
-  "-ngl","99","--n-cpu-moe","$N_CPU_MOE","-c","$CTX","-np","1","-b","$BATCH","-ub","$UBATCH"], stdout=open("/content/server.log","w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
-print("SERVER_STARTED", gguf)
+cmd = ["/content/bin/llama-server","-m",gguf,"--host","127.0.0.1","--port","$REMOTE_PORT",
+  "-ngl","99","-fa","$FLASH_ATTN","--n-cpu-moe","$N_CPU_MOE","-c","$CTX","-np","$NP","-ctk","$CACHE_K","-ctv","$CACHE_V","-t",str(int("$THREADS") or os.cpu_count()),"-tb",str(int("$THREADS") or os.cpu_count()),"-b","$BATCH","-ub","$UBATCH"]
+if draft: cmd += ["--model-draft",draft,"--spec-type","$SPEC_TYPE","--spec-draft-n-max","$SPEC_N_MAX"]
+subprocess.Popen(cmd, stdout=open("/content/server.log","w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
+print("SERVER_STARTED", gguf, draft)
 PY
 rexec "$R" 1800
 echo "waiting for /v1/models"

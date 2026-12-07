@@ -38,7 +38,7 @@ Long-prompt runs at `-c 80000` (about 60,000 token prompt, no OOM). Prompt tok/s
 - Chosen defaults: `CTX=80000`, `N_CPU_MOE=5`, `BATCH=2048`, `UBATCH=1024`. Raising `UBATCH` helped prompt speed more than lowering N, and both cost about the same VRAM.
 - Not tested: `UBATCH=2048` at N=5, `UBATCH=1024` at N=4, N=3 at 80000. With about 360 MiB free they will probably OOM.
 - Each figure is a single run on one prompt, so the gaps are indicative, not precise.
-- Not run yet: UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL. A smaller quant may fit with fewer expert layers on the CPU.
+- Q4_K_XL with the dspark drafter is now the default; see the next section. Not run yet: UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL.
 - One early probe returned HTTP 503 (temporary capacity); later allocations succeeded.
 - CPU count and compute unit price were not measured.
 
@@ -49,4 +49,27 @@ Long-prompt runs at `-c 80000` (about 60,000 token prompt, no OOM). Prompt tok/s
 
 ## L4 test plan
 
-Quant order, largest first: UD-Q8_K_XL (22.87 GB), UD-Q4_K_M (16.61), UD-IQ4_XS (15.73), UD-Q3_K_XL (13.63). Q8 does not fit fully on 24 GB. Q8 is done (see the L4 section). Next: Q4_K_M, IQ4_XS and Q3_K_XL at `CTX=80000`, starting with `N_CPU_MOE` low and raising it until the model loads.
+Superseded by the Q4_K_XL results below. The remaining quants (UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL) were not run.
+
+## L4: Q4_K_XL with speculative decoding
+
+Runtime: Colab L4 (23,034 MiB VRAM), UD-Q4_K_XL, `dspark-Inkling-2-Mini-Q8_0.gguf` drafter, `--spec-type draft-dspark`, `-ngl 99`, `--n-cpu-moe 0`, `-np 1`, q8_0 KV cache, `-b 2048 -ub 1024`. Prompt: a Swift coding prompt, one run per row.
+
+| Drafter | Draft length (N) | Generation tok/s | Acceptance | Prompt tok/s |
+|---|---|---|---|---|
+| none | n/a | 35.2 | n/a | 768 |
+| yes | 4 | 54.9 | 94% | 795 |
+| yes | 8 | 69.4 | 90% | 801 |
+| yes | 12 | 68.3 | 90% | 787 |
+| yes | 16 | 68.4 | 90% | 793 |
+
+N=8, 12 and 16 are within noise, so `SPEC_N_MAX=8` is the default.
+
+| Context (N=8) | Generation tok/s | VRAM used | Result |
+|---|---|---|---|
+| 80000 | 69.4 | not read | works |
+| 100000 | 68.0 | 22,270 to 22,376 MiB, about 200 to 300 MiB free | works, ceiling |
+| 110000 | none | n/a | `CUDA error: the resource allocation failed` in `cublas_handle` on the first request |
+
+- 120000 and 160000 were not tried because 110000 already fails. Without the drafter, 200000 context fit earlier at about 35 tok/s on code.
+- Each figure is a single run, so small gaps are indicative only.
