@@ -67,6 +67,18 @@ THINKING=off ./l4/qwen4/bench.sh         # non-thinking sampling
 
 Sampling is sent per request rather than left to the server defaults, so a run never silently changes output length between quants; throughput comparisons need equal token counts, which the JSON gives you.
 
+### Results: Unsloth Studio, Q4_K_XL on L4 (2026-12-09)
+
+Measured against the Studio-served model through the 8888 tunnel, streaming chat completions at `temperature=0`, `max_tokens=256`, prompt `data/code-slice.txt` (37,199 tokens). Studio runs Qwen4 in thinking mode, so every generated token is a reasoning token. Unlike `bench.sh`, which targets `llama-server`, this path exercises Studio's own inference stack and its prompt cache.
+
+| Run | Cached prompt tokens | TTFT | Generation tok/s | Wall |
+|---|---|---|---|---|
+| Cold | 0 / 37,199 | ~259 s (prefill) | ~1 | 261.5 s |
+| Cached 1 | 37,195 / 37,199 | 1.51 s | 40.0 | 7.9 s |
+| Cached 2 | 37,195 / 37,199 | 0.42 s | 46.0 | 6.0 s |
+
+Takeaways: generation is 40-46 tok/s on the L4 with the default Studio configuration; a cold 37K-token prefill costs about 143 tok/s (~4.3 min) and is only paid once, after which Studio caches the prompt and TTFT drops under 2 s. Repeated long prompts are therefore cheap; only the first pays full prefill.
+
 ## Deploying Q8 on an L4
 
 Expect it not to fit. Shard 1 alone is 40.53 GB against 23 GB of VRAM and about 13 GB of usable system RAM on the standard shape (measured on a T4 box: `MemTotal` 12.7 GiB), so even the largest expert offload leaves resident weights above what the machine has. `start.sh` reports `SERVER_DIED` with the tail of `/content/server.log`; that log names the buffer that failed. Two levers before giving up:
