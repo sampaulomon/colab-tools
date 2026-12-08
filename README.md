@@ -17,6 +17,10 @@ Scripts to run Inkling-2-Mini (llama.cpp, UD-Q4_K_XL GGUF) on a Google Colab T4 
 
 The server is then at `http://127.0.0.1:8090` (OpenAI compatible API).
 
+## Qwen4-35B-A3B (L4 or T4)
+
+`l4/qwen4/` runs Qwen4-35B-A3B GGUF on an L4 (or a T4 with `GPU=T4`) from the same combined archive, with no rebuild. It serves either through `llama-server` (`start.sh`, local port 8092) or through Unsloth Studio with its default parameters (`unsloth.sh`, local port 8888, needs `UNSLOTH_STUDIO_API_KEY` in your shell). `check.sh`, `bench.sh`, `sweep.sh` and `stop.sh` cover status, benchmarks, the `N_CPU_MOE` search and teardown. Logs go to `/tmp/qwen4-logs`. See `l4/qwen4/README.md`.
+
 ## Settings
 
 All settings live in `t4/env.sh` and can be overridden through the environment: `SESSION`, `GPU`, `REMOTE_PORT`, `LOCAL_PORT`, `HF_REPO`, `MODEL_REPO`, `MODEL_PATTERN`, `MODEL_DRAFT`, `SPEC_TYPE`, `SPEC_N_MAX`, `N_CPU_MOE`, `CTX`, `NP`, `CACHE_K`, `CACHE_V`, `FLASH_ATTN`, `THREADS`, `BATCH`, `UBATCH`, `COLAB_BIN`, `COLAB_SSH_KEY`. An empty `MODEL_DRAFT` runs without speculative decoding.
